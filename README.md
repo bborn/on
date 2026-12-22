@@ -243,6 +243,20 @@ mid-suite sends the next run to the next host, or to the pool, instead of queuei
 it. When every fixed host is passed over and there is no pool, the run queues on
 the first by priority, behind its lock.
 
+**Load-aware placement.** Before `on exec` takes a host it reads the host's 1-minute
+load and free memory. A host is passed over when `load + TEST_WORKERS` (from the
+project's exec env, host overrides included; 1 if unset) would exceed
+`cores - load_headroom`, or when free memory is under `min_free_mb`. A passed-over
+host sends the run to the project's pool if there is one; otherwise `on` prints
+`waiting for ivo: load 51/32, ...` and re-probes every 15 seconds (up to an hour).
+Per host: `load_headroom` (cores kept free, default 2), `max_load` (an absolute limit
+instead), `min_free_mb` (default 2048, 0 off), `load_check: false` (off). Explicit
+`on exec <host> ...` is not load-checked.
+
+**Orphan cleanup.** Without a tty, the remote command runs in its own session beside a
+watchdog. If the ssh session goes away, the whole process tree is TERMed (KILLed after
+10s) within a couple of seconds, and its lock is released.
+
 A host's (or a pool's) `exec.<project>.env` wins over the project's `env`. That lets one big host
 lift a limit that exists to protect small ones, such as `PARALLEL_WORKERS: "1"`.
 

@@ -49,10 +49,57 @@ type Host struct {
 	// unset everywhere keeps the old behaviour.
 	Priority int `yaml:"priority"`
 
+	// LoadHeadroom is how many cores `on exec` keeps free when deciding whether
+	// a run fits: a host is passed over when its 1-minute load plus the run's
+	// TEST_WORKERS would exceed cores minus this. Nil means DefaultLoadHeadroom.
+	LoadHeadroom *int `yaml:"load_headroom"`
+
+	// MaxLoad, when above 0, replaces "cores minus headroom" as the load a run
+	// may bring the host up to.
+	MaxLoad float64 `yaml:"max_load"`
+
+	// LoadCheck set to false turns load-aware placement off for this host.
+	LoadCheck *bool `yaml:"load_check"`
+
+	// MinFreeMB passes the host over for `on exec` when less memory than this is
+	// available. Nil means DefaultMinFreeMB; 0 turns the check off. A pool's own
+	// min_free_mb still applies on top.
+	MinFreeMB *int `yaml:"min_free_mb"`
+
 	// Exec holds per-project overrides for runs on this host. Its env is layered
 	// over the project's, so a big host can lift a limit that exists to protect
 	// small ones, such as PARALLEL_WORKERS.
 	Exec map[string]HostExec `yaml:"exec"`
+}
+
+// Defaults for load-aware placement.
+const (
+	DefaultLoadHeadroom = 2
+	DefaultMinFreeMB    = 2048
+)
+
+// LoadLimit is the highest 1-minute load a run may bring this host to, given
+// its core count.
+func (h Host) LoadLimit(cores int) float64 {
+	if h.MaxLoad > 0 {
+		return h.MaxLoad
+	}
+	headroom := DefaultLoadHeadroom
+	if h.LoadHeadroom != nil {
+		headroom = *h.LoadHeadroom
+	}
+	return float64(cores - headroom)
+}
+
+// LoadChecked reports whether placement looks at this host's load.
+func (h Host) LoadChecked() bool { return h.LoadCheck == nil || *h.LoadCheck }
+
+// MinFree is the available memory, in MB, below which the host is passed over.
+func (h Host) MinFree() int {
+	if h.MinFreeMB != nil {
+		return *h.MinFreeMB
+	}
+	return DefaultMinFreeMB
 }
 
 // HostExec is one project's run overrides on one host.

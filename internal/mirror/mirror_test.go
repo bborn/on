@@ -2,11 +2,14 @@ package mirror
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -593,4 +596,91 @@ func TestRunScriptSlotsTakeFirstFreeSlotAndExportSlotEnv(t *testing.T) {
 	if strings.Index(script, "export ON_SLOT") > strings.Index(script, "export REDIS_URL") {
 		t.Errorf("slot env must be exported after the slot is taken")
 	}
+}
+
+// runDetached starts script the way sshd does, as the child of a session
+// process, then lets that parent exit, which is what a dropped ssh connection
+// looks like to the script. It returns the pid file's contents once written.
+func runDetached(t *testing.T, script string) (pidFile string) {
+	t.Helper()
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "run.sh")
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The parent shell backgrounds the script, waits for the command to be up,
+	// and exits without waiting for it.
+	pidFile = filepath.Join(dir, "pid")
+	parent := fmt.Sprintf(`SHELL=/bin/sh ON_WATCH_INTERVAL=1 sh %s </dev/null >/dev/null 2>&1 &
+i=0; while [ ! -s %s ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done`, scriptPath, pidFile)
+	if out, err := exec.Command("sh", "-c", parent).CombinedOutput(); err != nil {
+		t.Fatalf("parent: %v %s", err, out)
+	}
+	return pidFile
+}
+
+func alive(pid int) bool { return syscall.Kill(pid, 0) == nil }
+
+func waitDead(pid int, d time.Duration) bool {
+	end := time.Now().Add(d)
+	for time.Now().Before(end) {
+		if !alive(pid) {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return !alive(pid)
+}
+
+// The motivating failure: the ssh session is gone but the test process tree
+// carries on. The command and a grandchild must both die.
+func TestRunScriptKillsCommandWhenSessionDrops(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "pid")
+	script := RunScript(Run{Path: dir, Cmd: []string{"sh", "-c",
+		"sleep 300 & echo $! > " + pidFile + ".child; echo $$ > " + pidFile + "; wait"}})
+	runDetached(t, script)
+	for i := 0; i < 50 && !fileHas(pidFile+".child"); i++ {
+		time.Sleep(100 * time.Millisecond)
+	}
+	cmdPID, childPID := readPID(t, pidFile), readPID(t, pidFile+".child")
+	if !waitDead(cmdPID, 15*time.Second) {
+		syscall.Kill(-cmdPID, syscall.SIGKILL)
+		t.Fatalf("command %d still running after its session dropped", cmdPID)
+	}
+	if !waitDead(childPID, 5*time.Second) {
+		syscall.Kill(childPID, syscall.SIGKILL)
+		t.Fatalf("grandchild %d still running after its session dropped", childPID)
+	}
+}
+
+// A normal run must keep its exit code, stdin and stdout.
+func TestRunScriptSupervisedKeepsExitStatusAndStdin(t *testing.T) {
+	script := RunScript(Run{Path: t.TempDir(), Cmd: []string{"sh", "-c", "cat; exit 7"}})
+	cmd := exec.Command("sh", "-c", script)
+	cmd.Env = append(os.Environ(), "SHELL=/bin/sh")
+	cmd.Stdin = strings.NewReader("hello\n")
+	out, err := cmd.Output()
+	ee, ok := err.(*exec.ExitError)
+	if !ok || ee.ExitCode() != 7 {
+		t.Fatalf("err = %v, want exit 7", err)
+	}
+	if string(out) != "hello\n" {
+		t.Fatalf("stdout = %q, want stdin passed through", out)
+	}
+}
+
+func fileHas(p string) bool { b, err := os.ReadFile(p); return err == nil && len(b) > 0 }
+
+func readPID(t *testing.T, p string) int {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatalf("pid file %s: %q", p, b)
+	}
+	return n
 }

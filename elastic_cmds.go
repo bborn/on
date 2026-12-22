@@ -26,20 +26,25 @@ type placement struct {
 // placeForExec picks a host for `on exec`: a fixed host serving the project when
 // one has room, otherwise a server from the project's elastic pool.
 func placeForExec(inv *inventory.Inventory, repo string) (placement, error) {
+	workers := execWorkers(inv, repo)
 	pool, hasPool := inv.PoolFor(repo)
 	if !hasPool {
-		h, err := pickHostFor(inv, repo)
+		h, err := pickHostLoad(inv, repo, workers)
 		return placement{host: h, done: func() {}}, err
 	}
 
 	var sts []fleet.Status
 	if candidates := inv.HostsFor(repo); len(candidates) > 0 {
-		sts = fleet.Probe(candidates, false)
+		sts = probeHosts(candidates, false)
 	}
+	sts, crowded := shed(sts, workers)
 	if h, _, ok := chooseHost(sts, pool.MinFreeMB, lockBusy(inv.ExecFor(repo))); ok {
 		return placement{host: h, done: func() {}}, nil
 	}
-	if len(sts) > 0 {
+	for _, c := range crowded {
+		fmt.Fprintf(os.Stderr, "  %s — passing over\n", c)
+	}
+	if len(sts) > 0 || len(crowded) > 0 {
 		fmt.Fprintf(os.Stderr, "  no fixed host has room (%dM free) and is idle for %s — using pool %s\n",
 			pool.MinFreeMB, repo, pool.Name)
 	}

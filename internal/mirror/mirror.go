@@ -311,8 +311,58 @@ func RunScript(r Run) string {
 	// exec so the command owns the exit status and signals directly.
 	fmt.Fprintf(&inner, "exec %s", remote.QuoteAll(r.Cmd))
 
-	return outer.String() + "exec ${SHELL:-/bin/sh} -lc " + remote.Quote(inner.String())
+	outer.WriteString("ON_INNER=" + remote.Quote(inner.String()) + "\n")
+	outer.WriteString(supervise)
+	return outer.String() + "exec ${SHELL:-/bin/sh} -lc \"$ON_INNER\""
 }
+
+// supervise makes the run die with its ssh session.
+//
+// Without a tty, sshd does not signal the remote command when the connection
+// drops; it just closes the pipes. A test suite that never writes to stdout
+// keeps going for as long as it likes (an InfluenceKit run did, for 46 minutes).
+// So the command runs in its own session (setsid), under this shell, with a
+// watchdog beside it. When the ssh session ends, this shell's parent (sshd's
+// session process) is gone and it has been reparented, which the watchdog
+// notices within a few seconds; it then TERMs the whole process group, and
+// KILLs what is left after a grace period. The flock on fd 9 lives inside that
+// group, so it is released with it.
+//
+// With a tty the kernel already hangs up the session, and setsid would stop ^C
+// reaching the command, so that path execs directly as before. A host without
+// setsid does the same.
+const supervise = `if [ -t 0 ] || ! command -v setsid >/dev/null 2>&1; then
+  exec ${SHELL:-/bin/sh} -lc "$ON_INNER"
+fi
+ON_PARENT=$PPID
+ON_ME=$$
+exec 8<&0
+setsid ${SHELL:-/bin/sh} -lc "$ON_INNER" <&8 8<&- &
+exec 8<&-
+ON_PID=$!
+on_live() { [ -n "$(ps -o stat= --pgid $ON_PID 2>/dev/null | grep -v '^Z')" ]; }
+on_reap() {
+  kill -s TERM -- -$ON_PID 2>/dev/null
+  n=0
+  while [ $n -lt 10 ] && on_live; do sleep 1; n=$((n+1)); done
+  kill -s KILL -- -$ON_PID 2>/dev/null
+}
+trap 'on_reap; exit 143' HUP INT TERM
+(
+  exec >/dev/null 2>&1 </dev/null
+  while sleep ${ON_WATCH_INTERVAL:-2}; do
+    kill -0 $ON_ME 2>/dev/null || exit 0
+    [ "$(ps -o ppid= -p $ON_ME 2>/dev/null | tr -d ' ')" = "$ON_PARENT" ] && continue
+    kill -TERM $ON_ME
+    exit 0
+  done
+) &
+ON_WATCH=$!
+wait $ON_PID
+rc=$?
+kill $ON_WATCH 2>/dev/null
+exit $rc
+`
 
 // writeLock emits a blocking flock held on a file descriptor.
 //

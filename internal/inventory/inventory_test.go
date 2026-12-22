@@ -347,3 +347,35 @@ func TestBillingMinutesDefaultsAndOverrides(t *testing.T) {
 		t.Fatalf("hetzner=%d digitalocean=%d other=%d", p.BillingMinutesFor("hetzner"), p.BillingMinutesFor("digitalocean"), p.BillingMinutesFor("other"))
 	}
 }
+
+func TestHostLoadSettings(t *testing.T) {
+	inv, err := Load(write(t, `
+hosts:
+  ivo:
+    ssh: ivo
+    load_headroom: 4
+    min_free_mb: 4096
+  tight:
+    ssh: tight
+    max_load: 10
+    load_check: false
+  plain:
+    ssh: plain
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ivo, tight, plain := inv.Hosts["ivo"], inv.Hosts["tight"], inv.Hosts["plain"]
+	if got := ivo.LoadLimit(32); got != 28 {
+		t.Errorf("headroom 4 on 32 cores: limit %v, want 28", got)
+	}
+	if ivo.MinFree() != 4096 {
+		t.Errorf("min_free_mb: %d", ivo.MinFree())
+	}
+	if got := tight.LoadLimit(32); got != 10 || tight.LoadChecked() {
+		t.Errorf("max_load/load_check: limit %v checked %v", got, tight.LoadChecked())
+	}
+	if got := plain.LoadLimit(32); got != 30 || !plain.LoadChecked() || plain.MinFree() != DefaultMinFreeMB {
+		t.Errorf("defaults: limit %v checked %v minfree %d", got, plain.LoadChecked(), plain.MinFree())
+	}
+}

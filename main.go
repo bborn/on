@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/bborn/on/internal/fleet"
 	"github.com/bborn/on/internal/inventory"
@@ -307,6 +308,14 @@ func resolveDir(inv *inventory.Inventory, host inventory.Host, o opts) (dir, clo
 // with the most memory available — the whole point being to land work where
 // there is room for it.
 func pickHostFor(inv *inventory.Inventory, repo string) (inventory.Host, error) {
+	return pickHostLoad(inv, repo, nil)
+}
+
+// pickHostLoad is pickHostFor for `on exec`: with workers set, a host whose load
+// (or free memory) leaves no room for the run is passed over, and when that
+// leaves nothing the run waits and probes again, rather than piling onto a host
+// that is already past its cores.
+func pickHostLoad(inv *inventory.Inventory, repo string, workers func(inventory.Host) int) (inventory.Host, error) {
 	candidates := inv.HostsFor(repo)
 	if len(candidates) == 0 {
 		if inv.CloneURL(repo) != "" {
@@ -317,20 +326,39 @@ func pickHostFor(inv *inventory.Inventory, repo string) (inventory.Host, error) 
 		return inventory.Host{}, fmt.Errorf("unknown project %q — inventory knows: %s",
 			repo, strings.Join(inv.ProjectNames(), ", "))
 	}
-	if len(candidates) == 1 {
+	if len(candidates) == 1 && workers == nil {
 		return candidates[0], nil
 	}
 
-	sts := fleet.Probe(candidates, false)
-	if h, _, ok := chooseHost(sts, 0, lockBusy(inv.ExecFor(repo))); ok {
-		return h, nil
+	start := time.Now()
+	var last string
+	for polls := 0; ; polls++ {
+		sts := probeHosts(candidates, false)
+		var crowded []string
+		if workers != nil {
+			sts, crowded = shed(sts, workers)
+		}
+		if h, _, ok := chooseHost(sts, 0, lockBusy(inv.ExecFor(repo))); ok {
+			return h, nil
+		}
+		if len(crowded) > 0 {
+			if time.Since(start) > loadWaitMax {
+				return inventory.Host{}, fmt.Errorf("gave up after %s waiting for %s", loadWaitMax, strings.Join(crowded, "; "))
+			}
+			waitNote(polls, &last, crowded)
+			sleepFor(loadPoll)
+			continue
+		}
+		// Every reachable host is busy: queue on the first in priority order, where
+		// the project's lock serialises the run behind the one already going.
+		if h, _, ok := chooseHost(sts, 0, nil); ok {
+			return h, nil
+		}
+		if len(candidates) == 1 {
+			return candidates[0], nil
+		}
+		return inventory.Host{}, fmt.Errorf("no reachable host serves %q", repo)
 	}
-	// Every reachable host is busy: queue on the first in priority order, where
-	// the project's lock serialises the run behind the one already going.
-	if h, _, ok := chooseHost(sts, 0, nil); ok {
-		return h, nil
-	}
-	return inventory.Host{}, fmt.Errorf("no reachable host serves %q", repo)
 }
 
 func cmdAttach(args []string) error {

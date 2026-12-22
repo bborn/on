@@ -5,7 +5,9 @@ import (
 	"os"
 	"os/exec"
 	"sort"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bborn/on/internal/fleet"
 	"github.com/bborn/on/internal/inventory"
@@ -81,3 +83,71 @@ var lockHeld = func(h inventory.Host, lockPath string) bool {
 	ee, ok := err.(*exec.ExitError)
 	return ok && ee.ExitCode() == 75
 }
+
+// execWorkers is how many test workers a run of repo will start on a host: the
+// TEST_WORKERS in its exec env (host overrides included), or 1 when unset or not
+// a plain number. It is what the run adds to the host's load.
+func execWorkers(inv *inventory.Inventory, repo string) func(inventory.Host) int {
+	cfg := inv.ExecFor(repo)
+	return func(h inventory.Host) int {
+		n, err := strconv.Atoi(strings.TrimSpace(h.ExecEnv(repo, cfg.Env)["TEST_WORKERS"]))
+		if err != nil || n < 1 {
+			return 1
+		}
+		return n
+	}
+}
+
+// crowded reports why a probed host should not take another run, or "" when it
+// has room: its 1-minute load plus the run's workers would pass the host's load
+// limit (cores less headroom, or max_load), or its free memory is below min_free_mb.
+// Unknown figures (a probe that read zero cores or no memory) never block.
+func crowded(st fleet.Status, workers int) string {
+	h := st.Host
+	if h.LoadChecked() && st.Cores > 0 {
+		limit := h.LoadLimit(st.Cores)
+		if st.Load+float64(workers) > limit {
+			return fmt.Sprintf("load %.0f/%d, %d workers more would pass %.0f", st.Load, st.Cores, workers, limit)
+		}
+	}
+	if h.LoadChecked() && st.TotalMB > 0 && h.MinFree() > 0 && st.AvailMB < h.MinFree() {
+		return fmt.Sprintf("%dM memory free, needs %dM", st.AvailMB, h.MinFree())
+	}
+	return ""
+}
+
+// shed drops hosts that are too loaded for the run, returning the rest and a
+// note for each one dropped. Unreachable hosts are kept for chooseHost to skip.
+func shed(sts []fleet.Status, workers func(inventory.Host) int) (kept []fleet.Status, notes []string) {
+	for _, st := range sts {
+		if st.Reachable {
+			if why := crowded(st, workers(st.Host)); why != "" {
+				notes = append(notes, fmt.Sprintf("%s: %s", st.Host.Name, why))
+				continue
+			}
+		}
+		kept = append(kept, st)
+	}
+	return kept, notes
+}
+
+// How often, and for how long, a run waits for a loaded host. Variables so tests
+// need not.
+var (
+	loadPoll    = 15 * time.Second
+	loadWaitMax = 60 * time.Minute
+	sleepFor    = time.Sleep
+)
+
+// waitNote prints a waiting line when what is being waited on changes, and
+// every few polls otherwise so a long wait shows it is alive.
+func waitNote(polls int, last *string, notes []string) {
+	msg := "waiting for " + strings.Join(notes, "; ")
+	if msg != *last || polls%8 == 0 {
+		fmt.Fprintf(os.Stderr, "  %s\n", msg)
+		*last = msg
+	}
+}
+
+// probeHosts is a variable so tests can stand in for ssh.
+var probeHosts = fleet.Probe
