@@ -9,6 +9,12 @@ bb=$(command -v bb) || { echo "bb not on PATH" >&2; exit 1; }
 unit=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 mkdir -p "$unit"
 sed -e "s|@ON@|$on|" -e "s|@BB@|$bb|" "$here/on-cleanup.service" > "$unit/on-cleanup.service"
+# bb finds its server through BB_SERVER_URL, which systemd does not inherit
+# from the login shell: carry it into the unit, or bb is unreachable and the
+# cleanup keeps every worktree.
+if [ -n "${BB_SERVER_URL:-}" ]; then
+  sed -i "/^\[Service\]/a Environment=BB_SERVER_URL=$BB_SERVER_URL" "$unit/on-cleanup.service"
+fi
 cp "$here/on-cleanup.timer" "$unit/on-cleanup.timer"
 if [ "${1:-}" = --dry-run-first ]; then "$on" cleanup --bb "$bb" --dry-run; fi
 systemctl --user daemon-reload
