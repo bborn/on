@@ -635,6 +635,11 @@ func waitDead(pid int, d time.Duration) bool {
 // The motivating failure: the ssh session is gone but the test process tree
 // carries on. The command and a grandchild must both die.
 func TestRunScriptKillsCommandWhenSessionDrops(t *testing.T) {
+	// The watchdog needs setsid (util-linux); macOS has none, and there the run
+	// script execs the command directly, as on a host without it.
+	if _, err := exec.LookPath("setsid"); err != nil {
+		t.Skip("no setsid on this machine")
+	}
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "pid")
 	script := RunScript(Run{Path: dir, Cmd: []string{"sh", "-c",
