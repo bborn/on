@@ -1,9 +1,12 @@
 package fleet
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseProbeLinuxAndMac(t *testing.T) {
@@ -60,5 +63,29 @@ Pages speculative:                         5000.
 	out, err := cmd.Output()
 	if err != nil || strings.TrimSpace(string(out)) != "703" { // 45000 pages * 16 KiB
 		t.Fatalf("got %q err %v", out, err)
+	}
+}
+
+func TestProbeCountsOnlyFreshReservations(t *testing.T) {
+	home := t.TempDir()
+	dir := filepath.Join(home, ".cache", "on", "reserve")
+	os.MkdirAll(dir, 0o755)
+	os.WriteFile(filepath.Join(dir, "a"), []byte("8\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "b"), []byte("4\n"), 0o644)
+	os.WriteFile(filepath.Join(dir, "junk"), []byte("x; rm -rf\n"), 0o644)
+	stale := filepath.Join(dir, "old")
+	os.WriteFile(stale, []byte("30\n"), 0o644)
+	past := time.Now().Add(-5 * time.Minute)
+	os.Chtimes(stale, past, past)
+	cmd := exec.Command("sh", "-c", probeScript)
+	cmd.Env = append(os.Environ(), "HOME="+home)
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var st Status
+	parseProbe(&st, strings.TrimSpace(string(out)))
+	if st.Reserved != 12 {
+		t.Fatalf("reserved %d, want 12 (8+4; the junk and the 5-minute-old file do not count)", st.Reserved)
 	}
 }

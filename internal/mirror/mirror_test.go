@@ -684,3 +684,13 @@ func readPID(t *testing.T, p string) int {
 	}
 	return n
 }
+
+func TestRunScriptReleasesTheReservationBeforeTheCommand(t *testing.T) {
+	dir := t.TempDir()
+	res := filepath.Join(dir, "res")
+	os.WriteFile(res, []byte("8"), 0o644)
+	script := RunScript(Run{Path: dir, Release: res, Cmd: []string{"sh", "-c", "test ! -e " + res}})
+	if out, err := exec.Command("sh", "-c", script).CombinedOutput(); err != nil {
+		t.Fatalf("reservation still there when the command started: %v %s", err, out)
+	}
+}

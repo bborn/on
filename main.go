@@ -751,6 +751,7 @@ func cmdExec(args []string) error {
 	// standing in, so `on exec bin/rails test` needs no arguments at all.
 	var host inventory.Host
 	done := func() {}
+	var reservation string
 	cmd := rest
 	explicit := false
 	if h, ok := inv.Hosts[rest[0]]; ok {
@@ -789,11 +790,11 @@ func cmdExec(args []string) error {
 		if err != nil {
 			return err
 		}
-		host, done = p.host, p.done
+		host, done, reservation = p.host, p.done, p.reservation
 	}
 
 	if explicit {
-		waitForExplicitHost(host, execWorkers(inv, repo)(host))
+		reservation = waitForExplicitHost(host, execWorkers(inv, repo)(host))
 	}
 
 	remotePath := mirror.Path(host.Workdir, local)
@@ -821,6 +822,7 @@ func cmdExec(args []string) error {
 	}
 
 	run := mirror.Run{
+		Release:       reservation,
 		Path:          remotePath,
 		Env:           host.ExecEnv(repo, cfg.Env),
 		Setup:         cfg.Setup,

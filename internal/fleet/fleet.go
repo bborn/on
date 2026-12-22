@@ -15,7 +15,9 @@ import (
 
 // probeScript reports cores, total MB, available MB, 1-minute load, the OS name
 // and, on macOS, the memory pressure level (1 normal, 2 warning, 4 critical; 0
-// when unknown).
+// when unknown), then the workers other runs have reserved on the host in the
+// last two minutes (see placement reservations: runs placed but not yet started,
+// whose load the 1-minute average does not show).
 //
 // Every field degrades to a zero rather than failing, so one unreadable value on
 // an unusual host does not blank the whole row. macOS counts free, inactive and
@@ -35,7 +37,13 @@ t=$(awk '/^MemTotal:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0
 a=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
 l=$(cut -d" " -f1 /proc/loadavg 2>/dev/null || echo 0)
 fi
-printf '%s\t%s\t%s\t%s\t%s\t%s\n' "${c:-0}" "${t:-0}" "${a:-0}" "${l:-0}" "$os" "${p:-0}"`
+rv=0
+for f in $(find "$HOME/.cache/on/reserve" -type f -mmin -2 2>/dev/null); do
+n=$(cat "$f" 2>/dev/null)
+case "$n" in ''|*[!0-9]*) n=0;; esac
+rv=$((rv + n))
+done
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "${c:-0}" "${t:-0}" "${a:-0}" "${l:-0}" "$os" "${p:-0}" "$rv"`
 
 // Status is one host's probe result.
 type Status struct {
@@ -52,6 +60,10 @@ type Status struct {
 	// level: 1 normal, 2 warning, 4 critical, 0 unknown or not macOS.
 	OS       string
 	Pressure int
+
+	// Reserved is the workers of runs placed here in the last two minutes that
+	// have not started yet; placement adds it to Load.
+	Reserved int
 
 	Sessions []session.Info
 }
@@ -142,6 +154,9 @@ func parseProbe(st *Status, line string) {
 	if len(f) >= 6 {
 		st.OS = strings.TrimSpace(f[4])
 		st.Pressure, _ = strconv.Atoi(strings.TrimSpace(f[5]))
+	}
+	if len(f) >= 7 {
+		st.Reserved, _ = strconv.Atoi(strings.TrimSpace(f[6]))
 	}
 }
 

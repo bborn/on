@@ -21,6 +21,8 @@ import (
 type placement struct {
 	host inventory.Host
 	done func()
+	// reservation is the host-side file holding this run's workers until it starts.
+	reservation string
 }
 
 // placeForExec picks a host for `on exec`; see placeByCPU.

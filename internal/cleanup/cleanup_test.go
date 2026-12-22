@@ -38,7 +38,7 @@ func TestDropsOnlyOldUnconnectedMatchingDatabases(t *testing.T) {
 			drops = append(drops, sql)
 			return "", nil
 		}
-		return "1|offerlab_test_old|0\n2|offerlab_test_new|0\n3|rails_test_busy|2\n4|influencekit_test_old|0\n5|offerlab_test_nover|0\n6|offerlab_prod|0\n", nil
+		return "1|offerlab_test_old|0\n2|offerlab_test_new|0\n3|rails_test_7|2\n4|influencekit_test_task9_1|0\n5|offerlab_test_nover|0\n6|offerlab_prod|0\n", nil
 	}
 	o, out := opts(t, run)
 	mkdb(t, o, "1", 72*time.Hour)
@@ -49,11 +49,11 @@ func TestDropsOnlyOldUnconnectedMatchingDatabases(t *testing.T) {
 	if err := o.dropTestDatabases(); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{`DROP DATABASE "offerlab_test_old"`, `DROP DATABASE "influencekit_test_old"`}
+	want := []string{`DROP DATABASE "offerlab_test_old"`, `DROP DATABASE "influencekit_test_task9_1"`}
 	if fmt.Sprint(drops) != fmt.Sprint(want) {
 		t.Fatalf("drops %v, want %v\n%s", drops, want, out)
 	}
-	if !strings.Contains(out.String(), "rails_test_busy: 2 connections") || !strings.Contains(out.String(), "offerlab_test_nover: cannot read") {
+	if !strings.Contains(out.String(), "rails_test_7: 2 connections") || !strings.Contains(out.String(), "offerlab_test_nover: cannot read") {
 		t.Fatalf("log:\n%s", out)
 	}
 }
@@ -114,13 +114,45 @@ func (f fixture) worktree(t *testing.T, thread, branch string) string {
 	return p
 }
 
+const notFound = `{"ok":false,"error":{"code":"thread_not_found","message":"HTTP 404: Thread not found"}}`
+
+// bbList answers `bb thread list` with threads and `bb thread get` as a bb that
+// knows no other thread.
 func bbList(threads string) Runner {
+	return bbWith(threads, nil)
+}
+
+// bbWith: get answers come from byID (id -> raw output; an "ERR:" prefix makes
+// it a failure with that text), anything else is not found.
+func bbWith(threads string, byID map[string]string) Runner {
 	return func(dir, name string, args ...string) (string, error) {
 		if name == "bb" {
+			if args[1] == "get" {
+				if v, ok := byID[args[2]]; ok {
+					if strings.HasPrefix(v, "ERR:") {
+						return "", fmt.Errorf("%s", v[4:])
+					}
+					return v, nil
+				}
+				return notFound, fmt.Errorf("exit status 1")
+			}
 			return threads, nil
 		}
 		return ExecRunner(dir, name, args...)
 	}
+}
+
+// aged backdates every file under root so "recently touched" does not hide the
+// rule being tested.
+func aged(t *testing.T, root string) {
+	t.Helper()
+	old := now.AddDate(0, 0, -60)
+	filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {
+		if err == nil {
+			os.Chtimes(p, old, old)
+		}
+		return nil
+	})
 }
 
 func thread(id, status string, daysAgo int) string {
@@ -158,6 +190,8 @@ func TestWorktreeRemovedOnlyWhenIdleCleanAndPushed(t *testing.T) {
 		thread("thr_old", "idle", 20), thread("thr_recent", "idle", 3), thread("thr_dirty", "idle", 30),
 		thread("thr_unpushed", "idle", 30), thread("thr_run", "active", 40),
 		thread("thr_del", "idle", 30), thread("thr_marker", "idle", 30)}, ",") + "]"
+	aged(t, f.root)
+	aged(t, filepath.Join(f.main, ".git", "worktrees"))
 	o, out := opts(t, bbList(list))
 	o.WorktreeGlobs = []string{f.root}
 	if err := o.removeWorktrees(); err != nil {
@@ -203,6 +237,8 @@ func TestWorktreesAllKeptWhenBBCannotBeRead(t *testing.T) {
 func TestWorktreeDryRunRemovesNothing(t *testing.T) {
 	f := newFixture(t)
 	p := f.worktree(t, "thr_old", "b-old")
+	aged(t, f.root)
+	aged(t, filepath.Join(f.main, ".git", "worktrees"))
 	o, out := opts(t, bbList("["+thread("thr_other", "idle", 1)+"]"))
 	o.DryRun, o.WorktreeGlobs = true, []string{f.root}
 	o.removeWorktrees()
@@ -238,5 +274,88 @@ func TestAllReportsFreeSpaceAndContinuesAfterAFailure(t *testing.T) {
 	s := out.String()
 	if !strings.Contains(s, "log truncated") || !strings.Contains(s, "free space on") {
 		t.Fatalf("a failed step must not stop the rest:\n%s", s)
+	}
+}
+
+// Each case is one thread directory that must survive and why.
+func TestWorktreesKeptWhenNotSafelyDone(t *testing.T) {
+	f := newFixture(t)
+	other := thread("thr_other", "idle", 1)
+	mk := func(id string) string { return f.worktree(t, id, "b-"+id) }
+
+	unreadable := mk("thr_unreadable") // missing from the list, bb get fails: keep
+	cut := mk("thr_cut")               // missing from the list but bb get says it is active: keep
+	noTime := mk("thr_notime")         // no updatedAt: keep
+	odd := mk("thr_odd")               // status bb added later: keep
+	envFile := mk("thr_env")           // ignored .env: keep
+	cache := mk("thr_cache")           // only ignored node_modules: remove
+	locked := mk("thr_locked")         // git worktree lock: keep
+	fresh := mk("thr_fresh")           // folder touched today: keep
+	archived := mk("thr_arch")         // archived: remove
+	os.WriteFile(filepath.Join(f.main, ".gitignore"), []byte(".env\nnode_modules/\n"), 0o644)
+	git(t, f.main, "add", ".")
+	git(t, f.main, "commit", "-m", "ignore")
+	git(t, f.main, "push", "origin", "main")
+	for _, p := range []string{envFile, cache} {
+		git(t, p, "merge", "-q", "main")
+	}
+	os.WriteFile(filepath.Join(envFile, ".env"), []byte("SECRET=1"), 0o644)
+	os.MkdirAll(filepath.Join(cache, "node_modules", "x"), 0o755)
+	os.WriteFile(filepath.Join(cache, "node_modules", "x", "i.js"), []byte("1"), 0o644)
+	git(t, f.main, "worktree", "lock", locked)
+
+	idle := func(id string) string { return thread(id, "idle", 40) }
+	list := "[" + strings.Join([]string{other, strings.Replace(idle("thr_notime"), fmt.Sprint(now.AddDate(0, 0, -40).UnixMilli()), "0", 1),
+		strings.Replace(idle("thr_odd"), `"idle"`, `"suspended"`, 1), idle("thr_env"), idle("thr_cache"), idle("thr_locked"), idle("thr_fresh"),
+		strings.Replace(idle("thr_arch"), `"deletedAt"`, `"archivedAt":1,"deletedAt"`, 1)}, ",") + "]"
+	aged(t, f.root)
+	aged(t, filepath.Join(f.main, ".git", "worktrees"))
+	os.WriteFile(filepath.Join(fresh, "today.txt"), nil, 0o644)
+	os.Chtimes(filepath.Dir(fresh), time.Now(), time.Now())
+	byID := map[string]string{
+		"thr_unreadable": "ERR:connection refused",
+		"thr_cut":        `{"thread":` + thread("thr_cut", "active", 0) + `}`,
+	}
+	o, out := opts(t, bbWith(list, byID))
+	o.Now = time.Now
+	o.WorktreeGlobs = []string{f.root}
+	if err := o.removeWorktrees(); err != nil {
+		t.Fatal(err)
+	}
+	for p, want := range map[string]bool{unreadable: true, cut: true, noTime: true, odd: true, envFile: true, locked: true, fresh: true, cache: false, archived: false} {
+		if _, err := os.Stat(p); (err == nil) != want {
+			t.Errorf("%s exists=%v want %v\n%s", filepath.Base(filepath.Dir(p)), err == nil, want, out)
+		}
+	}
+}
+
+func TestDatabaseNamesMatchOnlyKnownShapes(t *testing.T) {
+	for name, want := range map[string]bool{
+		"offerlab_test_task123_4": true, "offerlab_test_deploy_clone_a93daa76_edfe4e06": true,
+		"influencekit_test_task461224": true, "influencekit_test_task461224_2": true,
+		"rails_test_14": true, "rails_test-10": true, "rails_test_efa65_17": true, "rails_test_ik348679-11": true,
+		"rails_test": false, "influencekit_test": false, "influencekit_test_1": false, "rails_test_efa65": false,
+		"rails_testing": false, "offerlab_test": false, "offerlab_development_task1": false,
+	} {
+		if got := DefaultDBPattern.MatchString(name); got != want {
+			t.Errorf("%s: matches=%v want %v", name, got, want)
+		}
+	}
+}
+
+func TestDatabaseKeptWhileItsFilesAreStillBeingWritten(t *testing.T) {
+	run := func(dir, name string, args ...string) (string, error) {
+		if strings.HasPrefix(args[len(args)-1], "DROP") {
+			t.Fatalf("dropped %v", args)
+		}
+		return "1|offerlab_test_task5_1|0\n", nil
+	}
+	o, _ := opts(t, run)
+	mkdb(t, o, "1", 100*time.Hour) // created long ago
+	rel := filepath.Join(o.PGData, "base", "1", "16384")
+	os.WriteFile(rel, []byte("x"), 0o644)
+	os.Chtimes(rel, now.Add(-time.Hour), now.Add(-time.Hour)) // written an hour ago
+	if err := o.dropTestDatabases(); err != nil {
+		t.Fatal(err)
 	}
 }

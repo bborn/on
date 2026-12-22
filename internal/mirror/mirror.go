@@ -218,6 +218,10 @@ type Run struct {
 	// Path is the mirror directory on the remote host.
 	Path string
 
+	// Release is a placement reservation file removed just before the command
+	// starts (the command's own load takes over from it). Empty means none.
+	Release string
+
 	// Env is exported before everything else, so setup and prepare see it too.
 	Env map[string]string
 
@@ -308,6 +312,9 @@ func RunScript(r Run) string {
 		writePrepare(&inner, r)
 	}
 
+	if r.Release != "" {
+		fmt.Fprintf(&inner, "rm -f -- %s\n", remote.QuotePath(r.Release))
+	}
 	// exec so the command owns the exit status and signals directly.
 	fmt.Fprintf(&inner, "exec %s", remote.QuoteAll(r.Cmd))
 

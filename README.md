@@ -263,21 +263,56 @@ the pool is at `max_servers` or over its `daily_budget`, or there is no pool.
 warns and waits until the host has room, and after an hour runs there anyway.
 `ON_LOAD_CHECK=off` skips all load checks and waits.
 
-`on place [--repo p] [--json]` prints what placement sees and where it would run now.
+A run bigger than the host's room (a small host, a big `TEST_WORKERS`) takes the whole
+host however it is counted, so it is not held to `workers` of headroom: it only waits
+until the host's load is under half its limit (at least 1). An idle 4-core host takes an
+8-worker run.
+
+**Reservations.** The 1-minute load lags, so several `on exec` started within a minute
+would all pick the same host. Placement therefore writes `~/.cache/on/reserve/<id>` on
+the chosen host holding the run's workers; the probe adds every file under 2 minutes old
+to that host's load, and the run deletes its own file just before its command starts. It
+narrows the race, it does not close it (two placements probing in the same instant still
+see the same numbers). A reservation that can't be written is skipped.
+
+`on place [--repo p] [--json]` runs the same decision as `on exec` (load, workers,
+reservations, the project's lock, the pool's floor, cap and budget) and prints what it
+sees and where the run would go now. Without a project (and outside a project checkout)
+it also lists the pick for every project. It starts and locks nothing.
 
 Per host: `load_headroom` (cores kept free, default 2), `max_load` (absolute limit
 instead), `min_free_mb` (0 turns it off), `load_check: false` (off for this host).
 
-**Nightly cleanup (ivo).** `on cleanup [--dry-run] [--only db,worktrees,log]` drops
-`offerlab_test_*`, `rails_test*` and `influencekit_test*` databases in the pg-test
-Postgres that are over 2 days old and have no connections; removes bb thread worktrees
-when the thread has been idle 14+ days (or is gone from bb), the checkout is clean
-(deleted tracked files don't count) and HEAD is on a remote; and truncates
-`~/pg-test/server.log` over 100 MB. If `bb` can't be read it removes no worktrees.
+**Nightly cleanup (ivo).** `on cleanup [--dry-run] [--only db,worktrees,log]`:
+
+- Databases: drops only the shapes the projects create (`offerlab_test_*`,
+  `influencekit_test_task<N>[_<N>]`, `rails_test_<N>`, `rails_test-<N>`,
+  `rails_test_efa<N>_<N>`, `rails_test_ik<N>-<N>`); a bare `rails_test` or
+  `influencekit_test` is never touched. A database goes when it has no connections and
+  *no file in its directory was written for 2 days*. That is last activity, not
+  creation: a per-task database that every run of the task reuses stays as long as it is
+  used.
+- Worktrees (`~/.bb-machines/*/.../worktrees/thr_<id>-<n>`): a folder goes only when all
+  hold. The thread is idle or errored (any other status, including one bb adds later,
+  keeps it), has a last-activity time, and was idle 14+ days; or bb says it is archived,
+  deleted, or "thread not found" (a thread missing from `bb thread list` is looked up
+  with `bb thread get`; any answer but not-found keeps the folder, because the list can
+  be cut short). The folder's newest file time (top level, each checkout's top level,
+  `.git` HEAD and index) is over 14 days old. Each checkout is clean (deleted tracked
+  files don't count), has no stash and is not `git worktree lock`ed, HEAD is on a remote
+  (`git rev-list HEAD --not --remotes`), and `git status --ignored` shows nothing but
+  rebuildable paths (`node_modules`, `tmp`, `log`, `vendor/bundle`, `.bundle`,
+  `public/packs*`, `public/assets`, `coverage`, `storage`, `.cache`, `dist`, `build`);
+  an ignored `.env`, `config/master.key` or `.claude/settings.local.json` keeps it.
+  Folders holding only markers go too. If `bb` can't be read, nothing is removed.
+- `~/pg-test/server.log` is truncated over 100 MB.
+
 `deploy/install-cleanup.sh` installs the systemd user timer (03:30 daily).
 
 **Orphan cleanup.** Without a tty, the remote command runs in its own session beside a
-watchdog. If the ssh session goes away, the whole process tree is TERMed (KILLed after
+watchdog (macOS has neither `setsid` nor `flock`: there the command runs directly and
+project locks are not enforced, so a dropped session is not cleaned up and runs are not
+serialised on a Mac). If the ssh session goes away, the whole process tree is TERMed (KILLed after
 10s) within a couple of seconds, and its lock is released.
 
 A host's (or a pool's) `exec.<project>.env` wins over the project's `env`. That lets one big host

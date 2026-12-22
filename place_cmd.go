@@ -4,7 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
+	"time"
 
+	"github.com/bborn/on/internal/elastic"
+	"github.com/bborn/on/internal/fleet"
 	"github.com/bborn/on/internal/inventory"
 )
 
@@ -30,10 +34,66 @@ type placeReport struct {
 	// Pick is the host `on exec` would use now, "pool:<name>" when it would
 	// overflow, or "wait" when it would wait.
 	Pick string `json:"pick"`
+	// PickNote says why the pick is "wait" (pool at its cap or budget, say).
+	PickNote string `json:"pick_note,omitempty"`
+	// Projects is the pick for every project the inventory knows, from the same
+	// probes, so a fleet view can show where each kind of work would go.
+	Projects []projectPick `json:"projects,omitempty"`
+}
+
+type projectPick struct {
+	Project string `json:"project"`
+	Workers int    `json:"workers"`
+	Pick    string `json:"pick"`
+	Note    string `json:"note,omitempty"`
+}
+
+// poolRoom says why a pool cannot take another run right now, or "" when it can
+// (an idle server to reuse, or room under max_servers and budget). It starts and
+// changes nothing; it is the check acquire makes, without acting on it.
+var poolRoom = func(pool inventory.Pool) string {
+	m := elastic.New(pool)
+	if day := m.PausedDay(); day == elastic.UTCDay(time.Now()) {
+		return "daily budget reached"
+	}
+	servers, err := m.List()
+	if err != nil {
+		return "cannot list servers: " + err.Error()
+	}
+	var running []elastic.Server
+	for _, s := range servers {
+		if s.Status == "running" {
+			running = append(running, s)
+		}
+	}
+	if idle, _ := splitBusy(pool, running); len(idle) > 0 {
+		return ""
+	}
+	if len(servers) >= pool.MaxServers {
+		return fmt.Sprintf("at max_servers (%d)", pool.MaxServers)
+	}
+	return ""
+}
+
+// pickOf turns a decision into what `on exec` would do right now.
+func pickOf(d decision) (pick, note string) {
+	if d.Picked {
+		return d.Pick.Host.Name, ""
+	}
+	if d.HasPool {
+		if why := poolRoom(d.Pool); why == "" {
+			return "pool:" + d.Pool.Name, ""
+		} else {
+			return "wait", "pool " + d.Pool.Name + ": " + why
+		}
+	}
+	return "wait", strings.Join(d.Notes, "; ")
 }
 
 // on place [--repo <project>] [--json] — what `on exec` sees, and what it would
-// pick this instant. Nothing is started or locked.
+// pick this instant. It runs the same decision as `on exec` (load, workers,
+// reservations, project lock, pool floor and cap) and starts or locks nothing.
+// Without a project it also lists the pick for every project.
 func cmdPlace(args []string) error {
 	o, rest, err := parseFlags(args)
 	if err != nil {
@@ -57,47 +117,44 @@ func cmdPlace(args []string) error {
 			repo = detectProject(inv, wd)
 		}
 	}
-	var hosts []inventory.Host
-	if repo != "" {
-		hosts = inv.HostsFor(repo)
+	// One round of probes serves every project.
+	byName := map[string]fleet.Status{}
+	for _, st := range probeHosts(allHosts(inv), false) {
+		byName[st.Host.Name] = st
 	}
-	if len(hosts) == 0 {
-		hosts = allHosts(inv)
+	statusesFor := func(project string) []fleet.Status {
+		hosts := inv.HostsFor(project)
+		if project == "" || len(hosts) == 0 {
+			hosts = allHosts(inv)
+		}
+		var sts []fleet.Status
+		for _, h := range hosts {
+			sts = append(sts, byName[h.Name])
+		}
+		return sts
 	}
+
+	d := decide(inv, repo, statusesFor(repo))
 	rep := placeReport{Project: repo, Workers: 1}
-	if repo != "" {
-		if len(hosts) > 0 {
-			rep.Workers = execWorkers(inv, repo)(hosts[0])
-		}
+	if len(d.Statuses) > 0 && repo != "" {
+		rep.Workers = d.Workers(d.Statuses[0].Host)
 	}
-	workers := func(h inventory.Host) int {
-		if repo == "" {
-			return 1
-		}
-		return execWorkers(inv, repo)(h)
-	}
-	sts := probeHosts(hosts, false)
-	kept, _ := shed(sts, workers)
-	fits := map[string]bool{}
-	for _, k := range kept {
-		fits[k.Host.Name] = true
-	}
-	for _, st := range sts {
+	for _, st := range d.Statuses {
 		m := machineReport{Name: st.Host.Name, Reachable: st.Reachable, Error: st.Err, OS: st.OS, Cores: st.Cores,
-			Load: st.Load, FreeCores: st.FreeCores(), TotalMB: st.TotalMB, AvailMB: st.AvailMB, Pressure: st.Pressure}
-		if st.Reachable {
-			m.Skipped = crowded(st, workers(st.Host))
-		} else {
-			m.Skipped = "unreachable"
-		}
+			Load: st.Load + float64(st.Reserved), FreeCores: st.FreeCores(), TotalMB: st.TotalMB, AvailMB: st.AvailMB,
+			Pressure: st.Pressure, Skipped: d.Skipped[st.Host.Name]}
 		rep.Machines = append(rep.Machines, m)
 	}
-	rep.Pick = "wait"
-	if best, ok := chooseFreest(kept, 0, nil); ok {
-		rep.Pick = best.Host.Name
-	} else if repo != "" {
-		if pool, ok := inv.PoolFor(repo); ok {
-			rep.Pick = "pool:" + pool.Name
+	rep.Pick, rep.PickNote = pickOf(d)
+	if repo == "" {
+		for _, p := range inv.ProjectNames() {
+			pd := decide(inv, p, statusesFor(p))
+			pick, note := pickOf(pd)
+			w := 1
+			if len(pd.Statuses) > 0 {
+				w = pd.Workers(pd.Statuses[0].Host)
+			}
+			rep.Projects = append(rep.Projects, projectPick{Project: p, Workers: w, Pick: pick, Note: note})
 		}
 	}
 	if asJSON {
@@ -110,6 +167,13 @@ func cmdPlace(args []string) error {
 		}
 		fmt.Println(line)
 	}
-	fmt.Printf("on exec would use: %s\n", rep.Pick)
+	fmt.Printf("on exec would use: %s", rep.Pick)
+	if rep.PickNote != "" {
+		fmt.Printf(" (%s)", rep.PickNote)
+	}
+	fmt.Println()
+	for _, p := range rep.Projects {
+		fmt.Printf("  %-14s %s\n", p.Project, p.Pick)
+	}
 	return nil
 }
