@@ -369,13 +369,25 @@ hosts:
 	if got := ivo.LoadLimit(32); got != 28 {
 		t.Errorf("headroom 4 on 32 cores: limit %v, want 28", got)
 	}
-	if ivo.MinFree() != 4096 {
-		t.Errorf("min_free_mb: %d", ivo.MinFree())
+	if ivo.MinFree("Linux") != 4096 {
+		t.Errorf("min_free_mb: %d", ivo.MinFree("Linux"))
 	}
 	if got := tight.LoadLimit(32); got != 10 || tight.LoadChecked() {
 		t.Errorf("max_load/load_check: limit %v checked %v", got, tight.LoadChecked())
 	}
-	if got := plain.LoadLimit(32); got != 30 || !plain.LoadChecked() || plain.MinFree() != DefaultMinFreeMB {
-		t.Errorf("defaults: limit %v checked %v minfree %d", got, plain.LoadChecked(), plain.MinFree())
+	if got := plain.LoadLimit(32); got != 30 || !plain.LoadChecked() || plain.MinFree("Linux") != DefaultMinFreeMB {
+		t.Errorf("defaults: limit %v checked %v minfree %d", got, plain.LoadChecked(), plain.MinFree("Linux"))
+	}
+}
+
+func TestMacDefaultsToHighMemoryFloor(t *testing.T) {
+	h := Host{}
+	if h.MinFree("Darwin") != 8192 || h.MinFree("Linux") != 2048 {
+		t.Fatalf("mac %d linux %d", h.MinFree("Darwin"), h.MinFree("Linux"))
+	}
+	n := 12000
+	h.MinFreeMB = &n
+	if h.MinFree("Darwin") != 12000 {
+		t.Fatal("min_free_mb should win on a Mac")
 	}
 }

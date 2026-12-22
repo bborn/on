@@ -1,0 +1,9 @@
+[Unit]
+Description=on cleanup: stale test databases, finished bb worktrees, pg-test log
+
+[Service]
+Type=oneshot
+# install-cleanup.sh replaces @ON@ and @BB@ with the real paths.
+ExecStart=@ON@ cleanup --bb @BB@
+Nice=10
+IOSchedulingClass=idle

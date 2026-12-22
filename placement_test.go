@@ -1,10 +1,12 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/bborn/on/internal/elastic"
 	"github.com/bborn/on/internal/fleet"
 	"github.com/bborn/on/internal/inventory"
 )
@@ -147,43 +149,194 @@ func TestExecWorkersReadsTestWorkersWithHostOverride(t *testing.T) {
 	}
 }
 
-func TestPickHostLoadWaitsThenRunsWhenLoadDrops(t *testing.T) {
-	fleetLoad := []float64{60, 45, 4}
-	probes := 0
-	restore := stubProbe(t, func(hs []inventory.Host) []fleet.Status {
-		l := fleetLoad[min(probes, len(fleetLoad)-1)]
-		probes++
-		return []fleet.Status{{Host: hs[0], Reachable: true, Cores: 32, Load: l, TotalMB: 1e5, AvailMB: 9e4}}
-	})
-	defer restore()
-	slept := 0
-	oldSleep := sleepFor
-	sleepFor = func(time.Duration) { slept++ }
-	defer func() { sleepFor = oldSleep }()
+func mac(load float64, availMB, pressure int) fleet.Status {
+	return fleet.Status{Host: inventory.Host{Name: "bruce", Priority: 5}, Reachable: true, OS: "Darwin",
+		Cores: 10, Load: load, TotalMB: 24576, AvailMB: availMB, Pressure: pressure}
+}
 
-	inv := twoHostInventory()
-	h, err := pickHostLoad(inv, "ik", workers(10))
-	if err != nil || h.Name != "ivo" {
-		t.Fatalf("got %v %v", h.Name, err)
+func TestMacNeedsNormalPressureAndHighFreeMemory(t *testing.T) {
+	if why := crowded(mac(1, 12000, 1), 2); why != "" {
+		t.Errorf("idle Mac with 12G free and normal pressure should fit, got %q", why)
 	}
-	if slept != 2 {
-		t.Errorf("slept %d times, want 2 (load 60, then 45, then 4)", slept)
+	if why := crowded(mac(1, 12000, 2), 2); !strings.Contains(why, "pressure warning") {
+		t.Errorf("warning pressure must skip, got %q", why)
+	}
+	if why := crowded(mac(1, 6000, 1), 2); !strings.Contains(why, "needs 8192M") {
+		t.Errorf("6G free is under the 8G floor, got %q", why)
+	}
+	if why := crowded(mac(1, 12000, 0), 2); why == "" {
+		t.Error("unknown pressure means in doubt: skip")
+	}
+	lowTotal := mac(1, 12000, 1)
+	lowTotal.TotalMB = 0
+	if why := crowded(lowTotal, 2); why == "" {
+		t.Error("an unreadable memory total on a Mac means in doubt: skip")
+	}
+	n := 4000
+	m := mac(1, 6000, 1)
+	m.Host.MinFreeMB = &n
+	if why := crowded(m, 2); why != "" {
+		t.Errorf("min_free_mb should lower the Mac floor, got %q", why)
 	}
 }
 
-func TestPickHostLoadPrefersAnotherHostOverWaiting(t *testing.T) {
-	restore := stubProbe(t, func(hs []inventory.Host) []fleet.Status {
-		return []fleet.Status{
-			{Host: hs[0], Reachable: true, Cores: 32, Load: 70, TotalMB: 1e5, AvailMB: 9e4},
-			{Host: hs[1], Reachable: true, Cores: 8, Load: 0, TotalMB: 1e5, AvailMB: 9e4},
-		}
-	})
-	defer restore()
-	oldSleep := sleepFor
-	sleepFor = func(time.Duration) { t.Fatal("should not wait when another host fits") }
-	defer func() { sleepFor = oldSleep }()
-	h, err := pickHostLoad(twoHostInventory(), "ik", workers(2))
-	if err != nil || h.Name != "small" {
-		t.Fatalf("got %q %v, want small", h.Name, err)
+func TestChooseFreestRanksByIdleCoresNotRatio(t *testing.T) {
+	ivo := loaded("ivo", 32, 20, 90000)  // 12 idle
+	mona := loaded("mona", 4, 0.2, 9000) // 3.8 idle
+	got, ok := chooseFreest([]fleet.Status{mona, ivo}, 0, nil)
+	if !ok || got.Host.Name != "ivo" {
+		t.Fatalf("got %q", got.Host.Name)
 	}
+	ivo.Load = 31 // 1 idle: now the small idle host wins
+	got, _ = chooseFreest([]fleet.Status{ivo, mona}, 0, nil)
+	if got.Host.Name != "mona" {
+		t.Fatalf("got %q, want mona", got.Host.Name)
+	}
+}
+
+func TestChooseFreestTieGoesToPriorityAndSkipsLockedHosts(t *testing.T) {
+	a, b := loaded("a", 8, 0, 9000), loaded("b", 8, 0, 9000)
+	a.Host.Priority, b.Host.Priority = 1, 0
+	got, _ := chooseFreest([]fleet.Status{a, b}, 0, nil)
+	if got.Host.Name != "b" {
+		t.Fatalf("got %q", got.Host.Name)
+	}
+	got, _ = chooseFreest([]fleet.Status{a, b}, 0, func(h inventory.Host) bool { return h.Name == "b" })
+	if got.Host.Name != "a" {
+		t.Fatalf("got %q", got.Host.Name)
+	}
+}
+
+func noSleep(t *testing.T) *int {
+	t.Helper()
+	n := 0
+	old := sleepFor
+	sleepFor = func(time.Duration) { n++ }
+	t.Cleanup(func() { sleepFor = old })
+	return &n
+}
+
+func TestPlaceByCPUPicksFreestAmongIvoMonaBruce(t *testing.T) {
+	defer stubProbe(t, func(hs []inventory.Host) []fleet.Status {
+		return []fleet.Status{
+			{Host: hs[0], Reachable: true, Cores: 32, Load: 10, TotalMB: 1e5, AvailMB: 9e4, OS: "Linux"},
+			{Host: hs[1], Reachable: true, Cores: 4, Load: 0, TotalMB: 1e5, AvailMB: 9e4, OS: "Linux"},
+		}
+	})()
+	noSleep(t)
+	p, err := placeByCPU(twoHostInventory(), "ik")
+	if err != nil || p.host.Name != "ivo" {
+		t.Fatalf("got %q %v", p.host.Name, err)
+	}
+}
+
+func TestPlaceByCPUWaitsWhenNoPoolAndLoadDrops(t *testing.T) {
+	loads := []float64{60, 45, 4}
+	probes := 0
+	defer stubProbe(t, func(hs []inventory.Host) []fleet.Status {
+		l := loads[min(probes, len(loads)-1)]
+		probes++
+		return []fleet.Status{{Host: hs[0], Reachable: true, Cores: 32, Load: l, TotalMB: 1e5, AvailMB: 9e4}}
+	})()
+	slept := noSleep(t)
+	inv := twoHostInventory()
+	delete(inv.Hosts, "small")
+	inv.Exec = map[string]inventory.ExecConfig{"ik": {Env: map[string]string{"TEST_WORKERS": "10"}}}
+	p, err := placeByCPU(inv, "ik")
+	if err != nil || p.host.Name != "ivo" || *slept != 2 {
+		t.Fatalf("got %q %v after %d sleeps, want ivo after 2", p.host.Name, err, *slept)
+	}
+}
+
+func TestPlaceByCPUOverflowsToPoolInsteadOfWaiting(t *testing.T) {
+	defer stubProbe(t, func(hs []inventory.Host) []fleet.Status {
+		return []fleet.Status{{Host: hs[0], Reachable: true, Cores: 32, Load: 70, TotalMB: 1e5, AvailMB: 9e4}}
+	})()
+	slept := noSleep(t)
+	old := acquirePool
+	acquirePool = func(inventory.Pool) (placement, error) {
+		return placement{host: inventory.Host{Name: "hetzner-1"}, done: func() {}}, nil
+	}
+	defer func() { acquirePool = old }()
+	inv := poolInventory()
+	p, err := placeByCPU(inv, "ik")
+	if err != nil || p.host.Name != "hetzner-1" || *slept != 0 {
+		t.Fatalf("got %q %v, slept %d", p.host.Name, err, *slept)
+	}
+}
+
+func TestPlaceByCPUWaitsOnlyWhenPoolFullOrOverBudget(t *testing.T) {
+	for name, poolErr := range map[string]error{"cap": errPoolFull, "budget": fmt.Errorf("pool: %w", elastic.ErrPaused)} {
+		t.Run(name, func(t *testing.T) {
+			probes := 0
+			defer stubProbe(t, func(hs []inventory.Host) []fleet.Status {
+				l := 70.0
+				if probes++; probes > 2 {
+					l = 1
+				}
+				return []fleet.Status{{Host: hs[0], Reachable: true, Cores: 32, Load: l, TotalMB: 1e5, AvailMB: 9e4}}
+			})()
+			slept := noSleep(t)
+			old := acquirePool
+			acquirePool = func(inventory.Pool) (placement, error) { return placement{}, poolErr }
+			defer func() { acquirePool = old }()
+			p, err := placeByCPU(poolInventory(), "ik")
+			if err != nil || p.host.Name != "ivo" || *slept != 2 {
+				t.Fatalf("got %q %v, slept %d; want ivo after 2 waits", p.host.Name, err, *slept)
+			}
+		})
+	}
+}
+
+func TestPlaceByCPUPoolErrorsOtherThanFullAreReported(t *testing.T) {
+	defer stubProbe(t, func(hs []inventory.Host) []fleet.Status {
+		return []fleet.Status{{Host: hs[0], Reachable: true, Cores: 32, Load: 70, TotalMB: 1e5, AvailMB: 9e4}}
+	})()
+	noSleep(t)
+	old := acquirePool
+	acquirePool = func(inventory.Pool) (placement, error) { return placement{}, fmt.Errorf("no api token") }
+	defer func() { acquirePool = old }()
+	if _, err := placeByCPU(poolInventory(), "ik"); err == nil || !strings.Contains(err.Error(), "no api token") {
+		t.Fatalf("err %v", err)
+	}
+}
+
+func poolInventory() *inventory.Inventory {
+	inv := twoHostInventory()
+	delete(inv.Hosts, "small")
+	inv.Elastic = map[string]inventory.Pool{"hz": {Name: "hz", Serves: []string{"ik"}, MaxServers: 2}}
+	return inv
+}
+
+func TestWaitForExplicitHostWaitsThenHonoursChoice(t *testing.T) {
+	probes := 0
+	defer stubProbe(t, func(hs []inventory.Host) []fleet.Status {
+		l := 60.0
+		if probes++; probes > 3 {
+			l = 2
+		}
+		return []fleet.Status{{Host: hs[0], Reachable: true, Cores: 32, Load: l, TotalMB: 1e5, AvailMB: 9e4}}
+	})()
+	slept := noSleep(t)
+	waitForExplicitHost(inventory.Host{Name: "ivo"}, 10)
+	if *slept != 3 {
+		t.Fatalf("slept %d, want 3", *slept)
+	}
+
+	// A host that never clears is still used once the wait runs out.
+	probes = -1000
+	oldMax := loadWaitMax
+	loadWaitMax = -1
+	defer func() { loadWaitMax = oldMax }()
+	waitForExplicitHost(inventory.Host{Name: "ivo"}, 10) // returns, does not hang or error
+}
+
+func TestLoadCheckOffSkipsEverything(t *testing.T) {
+	t.Setenv("ON_LOAD_CHECK", "off")
+	kept, notes := shed([]fleet.Status{loaded("ivo", 32, 99, 10)}, workers(10))
+	if len(kept) != 1 || len(notes) != 0 {
+		t.Fatalf("kept %v notes %v", kept, notes)
+	}
+	defer stubProbe(t, func([]inventory.Host) []fleet.Status { t.Fatal("probed"); return nil })()
+	waitForExplicitHost(inventory.Host{Name: "ivo"}, 10)
 }

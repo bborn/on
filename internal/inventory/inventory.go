@@ -62,7 +62,8 @@ type Host struct {
 	LoadCheck *bool `yaml:"load_check"`
 
 	// MinFreeMB passes the host over for `on exec` when less memory than this is
-	// available. Nil means DefaultMinFreeMB; 0 turns the check off. A pool's own
+	// available. Nil means DefaultMinFreeMB (DefaultMinFreeMBMac on a Mac, which
+	// must also report normal memory pressure); 0 turns the check off. A pool's own
 	// min_free_mb still applies on top.
 	MinFreeMB *int `yaml:"min_free_mb"`
 
@@ -76,6 +77,7 @@ type Host struct {
 const (
 	DefaultLoadHeadroom = 2
 	DefaultMinFreeMB    = 2048
+	DefaultMinFreeMBMac = 8192
 )
 
 // LoadLimit is the highest 1-minute load a run may bring this host to, given
@@ -95,9 +97,14 @@ func (h Host) LoadLimit(cores int) float64 {
 func (h Host) LoadChecked() bool { return h.LoadCheck == nil || *h.LoadCheck }
 
 // MinFree is the available memory, in MB, below which the host is passed over.
-func (h Host) MinFree() int {
+// A Mac (os "Darwin") gets the higher DefaultMinFreeMBMac: it runs out of memory
+// long before CPU, and is meant to be the last place work goes.
+func (h Host) MinFree(os string) int {
 	if h.MinFreeMB != nil {
 		return *h.MinFreeMB
+	}
+	if os == "Darwin" {
+		return DefaultMinFreeMBMac
 	}
 	return DefaultMinFreeMB
 }

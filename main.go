@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
-	"time"
 
 	"github.com/bborn/on/internal/fleet"
 	"github.com/bborn/on/internal/inventory"
@@ -44,6 +43,8 @@ elastic pools (on-demand servers booted from a snapshot, deleted when idle):
   on up <pool>                     start a server now
   on down <server>... | --pool <p> delete servers now
   on reap [--dry-run]              delete idle/over-age/over-budget servers (cron)
+  on place [--repo p] [--json]     free CPU/memory per host, and where on exec would run now
+  on cleanup [--dry-run]           nightly: stale test databases, finished worktrees, pg log (ivo)
   on offers <pool>                 what the pool would boot, cheapest first
   on image build <pool> <provider> build the pool's image on that provider (its build: script)
 
@@ -102,6 +103,10 @@ func run(args []string) error {
 		return cmdImage(args[1:])
 	case "reap":
 		return cmdReap(args[1:])
+	case "cleanup":
+		return cmdCleanup(args[1:])
+	case "place":
+		return cmdPlace(args[1:])
 	case "forward":
 		return cmdForward(args[1:])
 	case "completion":
@@ -308,14 +313,6 @@ func resolveDir(inv *inventory.Inventory, host inventory.Host, o opts) (dir, clo
 // with the most memory available — the whole point being to land work where
 // there is room for it.
 func pickHostFor(inv *inventory.Inventory, repo string) (inventory.Host, error) {
-	return pickHostLoad(inv, repo, nil)
-}
-
-// pickHostLoad is pickHostFor for `on exec`: with workers set, a host whose load
-// (or free memory) leaves no room for the run is passed over, and when that
-// leaves nothing the run waits and probes again, rather than piling onto a host
-// that is already past its cores.
-func pickHostLoad(inv *inventory.Inventory, repo string, workers func(inventory.Host) int) (inventory.Host, error) {
 	candidates := inv.HostsFor(repo)
 	if len(candidates) == 0 {
 		if inv.CloneURL(repo) != "" {
@@ -326,39 +323,20 @@ func pickHostLoad(inv *inventory.Inventory, repo string, workers func(inventory.
 		return inventory.Host{}, fmt.Errorf("unknown project %q — inventory knows: %s",
 			repo, strings.Join(inv.ProjectNames(), ", "))
 	}
-	if len(candidates) == 1 && workers == nil {
+	if len(candidates) == 1 {
 		return candidates[0], nil
 	}
 
-	start := time.Now()
-	var last string
-	for polls := 0; ; polls++ {
-		sts := probeHosts(candidates, false)
-		var crowded []string
-		if workers != nil {
-			sts, crowded = shed(sts, workers)
-		}
-		if h, _, ok := chooseHost(sts, 0, lockBusy(inv.ExecFor(repo))); ok {
-			return h, nil
-		}
-		if len(crowded) > 0 {
-			if time.Since(start) > loadWaitMax {
-				return inventory.Host{}, fmt.Errorf("gave up after %s waiting for %s", loadWaitMax, strings.Join(crowded, "; "))
-			}
-			waitNote(polls, &last, crowded)
-			sleepFor(loadPoll)
-			continue
-		}
-		// Every reachable host is busy: queue on the first in priority order, where
-		// the project's lock serialises the run behind the one already going.
-		if h, _, ok := chooseHost(sts, 0, nil); ok {
-			return h, nil
-		}
-		if len(candidates) == 1 {
-			return candidates[0], nil
-		}
-		return inventory.Host{}, fmt.Errorf("no reachable host serves %q", repo)
+	sts := fleet.Probe(candidates, false)
+	if h, _, ok := chooseHost(sts, 0, lockBusy(inv.ExecFor(repo))); ok {
+		return h, nil
 	}
+	// Every reachable host is busy: queue on the first in priority order, where
+	// the project's lock serialises the run behind the one already going.
+	if h, _, ok := chooseHost(sts, 0, nil); ok {
+		return h, nil
+	}
+	return inventory.Host{}, fmt.Errorf("no reachable host serves %q", repo)
 }
 
 func cmdAttach(args []string) error {
@@ -774,7 +752,9 @@ func cmdExec(args []string) error {
 	var host inventory.Host
 	done := func() {}
 	cmd := rest
+	explicit := false
 	if h, ok := inv.Hosts[rest[0]]; ok {
+		explicit = true
 		host, cmd = h, rest[1:]
 		after, remainder, ferr := parseFlags(cmd)
 		if ferr != nil {
@@ -810,6 +790,10 @@ func cmdExec(args []string) error {
 			return err
 		}
 		host, done = p.host, p.done
+	}
+
+	if explicit {
+		waitForExplicitHost(host, execWorkers(inv, repo)(host))
 	}
 
 	remotePath := mirror.Path(host.Workdir, local)

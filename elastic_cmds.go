@@ -23,38 +23,25 @@ type placement struct {
 	done func()
 }
 
-// placeForExec picks a host for `on exec`: a fixed host serving the project when
-// one has room, otherwise a server from the project's elastic pool.
+// placeForExec picks a host for `on exec`; see placeByCPU.
 func placeForExec(inv *inventory.Inventory, repo string) (placement, error) {
-	workers := execWorkers(inv, repo)
-	pool, hasPool := inv.PoolFor(repo)
-	if !hasPool {
-		h, err := pickHostLoad(inv, repo, workers)
-		return placement{host: h, done: func() {}}, err
-	}
-
-	var sts []fleet.Status
-	if candidates := inv.HostsFor(repo); len(candidates) > 0 {
-		sts = probeHosts(candidates, false)
-	}
-	sts, crowded := shed(sts, workers)
-	if h, _, ok := chooseHost(sts, pool.MinFreeMB, lockBusy(inv.ExecFor(repo))); ok {
-		return placement{host: h, done: func() {}}, nil
-	}
-	for _, c := range crowded {
-		fmt.Fprintf(os.Stderr, "  %s — passing over\n", c)
-	}
-	if len(sts) > 0 || len(crowded) > 0 {
-		fmt.Fprintf(os.Stderr, "  no fixed host has room (%dM free) and is idle for %s — using pool %s\n",
-			pool.MinFreeMB, repo, pool.Name)
-	}
-	return acquire(pool, false)
+	return placeByCPU(inv, repo)
 }
+
+// errPoolFull means the pool is at max_servers with nothing idle, and the caller
+// asked not to share a busy server.
+var errPoolFull = fmt.Errorf("at max_servers")
 
 // acquire returns a pool server for a run: an idle one if the pool has it,
 // otherwise a new one, otherwise (at max_servers) the least loaded busy one,
 // where the project's lock queues the run.
 func acquire(pool inventory.Pool, forceNew bool) (placement, error) {
+	return acquireOpt(pool, forceNew, true)
+}
+
+// acquireOpt is acquire; with share false, a pool at max_servers returns
+// errPoolFull rather than queueing the run on a busy server.
+func acquireOpt(pool inventory.Pool, forceNew, share bool) (placement, error) {
 	if elastic.IncludeMissing() {
 		return placement{}, fmt.Errorf("pool servers resolve through an ssh config include — add this line near the top of ~/.ssh/config:\n\n  %s\n", elastic.IncludeLine())
 	}
@@ -83,6 +70,9 @@ func acquire(pool inventory.Pool, forceNew bool) (placement, error) {
 			return use(h, s), nil
 		}
 		if len(servers) >= pool.MaxServers {
+			if !share {
+				return placement{}, errPoolFull
+			}
 			if s, ok := roomiest(pool, busy); ok {
 				fmt.Fprintf(os.Stderr, "  pool %s is at max_servers (%d); sharing busy %s\n", pool.Name, pool.MaxServers, s.Name)
 				return use(h, s), nil

@@ -243,15 +243,38 @@ mid-suite sends the next run to the next host, or to the pool, instead of queuei
 it. When every fixed host is passed over and there is no pool, the run queues on
 the first by priority, behind its lock.
 
-**Load-aware placement.** Before `on exec` takes a host it reads the host's 1-minute
-load and free memory. A host is passed over when `load + TEST_WORKERS` (from the
-project's exec env, host overrides included; 1 if unset) would exceed
-`cores - load_headroom`, or when free memory is under `min_free_mb`. A passed-over
-host sends the run to the project's pool if there is one; otherwise `on` prints
-`waiting for ivo: load 51/32, ...` and re-probes every 15 seconds (up to an hour).
-Per host: `load_headroom` (cores kept free, default 2), `max_load` (an absolute limit
-instead), `min_free_mb` (default 2048, 0 off), `load_check: false` (off). Explicit
-`on exec <host> ...` is not load-checked.
+**Placement by free CPU.** Automatic placement (`on exec` with no host named; dev
+servers and builds go through it too) probes every fixed host that serves the project
+and picks the one with the most *idle cores* (cores minus 1-minute load), not the
+first by priority. Idle cores, not a load ratio, so a small idle host beats a big busy
+one. `priority` only breaks ties. A host is passed over when `load + TEST_WORKERS`
+(project exec env, host overrides included; 1 if unset) would exceed
+`cores - load_headroom`, or free memory is under `min_free_mb`.
+
+A Mac (`uname` Darwin) is a candidate only with normal macOS memory pressure and at
+least `min_free_mb` available (default 8192 there, 2048 elsewhere); if its memory can't
+be read it is skipped.
+
+When no fixed host fits, the run overflows to the project's elastic pool. It waits
+(`waiting for ivo: load 51/32, ...`, re-probing every 15 s, up to an hour) only when
+the pool is at `max_servers` or over its `daily_budget`, or there is no pool.
+
+`on exec <host> ...` names a host, so it is never rerouted, but it is load-checked: it
+warns and waits until the host has room, and after an hour runs there anyway.
+`ON_LOAD_CHECK=off` skips all load checks and waits.
+
+`on place [--repo p] [--json]` prints what placement sees and where it would run now.
+
+Per host: `load_headroom` (cores kept free, default 2), `max_load` (absolute limit
+instead), `min_free_mb` (0 turns it off), `load_check: false` (off for this host).
+
+**Nightly cleanup (ivo).** `on cleanup [--dry-run] [--only db,worktrees,log]` drops
+`offerlab_test_*`, `rails_test*` and `influencekit_test*` databases in the pg-test
+Postgres that are over 2 days old and have no connections; removes bb thread worktrees
+when the thread has been idle 14+ days (or is gone from bb), the checkout is clean
+(deleted tracked files don't count) and HEAD is on a remote; and truncates
+`~/pg-test/server.log` over 100 MB. If `bb` can't be read it removes no worktrees.
+`deploy/install-cleanup.sh` installs the systemd user timer (03:30 daily).
 
 **Orphan cleanup.** Without a tty, the remote command runs in its own session beside a
 watchdog. If the ssh session goes away, the whole process tree is TERMed (KILLed after
