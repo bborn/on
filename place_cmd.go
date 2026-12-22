@@ -95,17 +95,23 @@ func pickOf(d decision) (pick, note string) {
 // reservations, project lock, pool floor and cap) and starts or locks nothing.
 // Without a project it also lists the pick for every project.
 func cmdPlace(args []string) error {
-	o, rest, err := parseFlags(args)
-	if err != nil {
-		return err
-	}
+	// --json is place's own flag; parseFlags knows only the shared ones and
+	// rejects anything else, so take it out first.
 	asJSON := false
-	for _, a := range rest {
+	var shared []string
+	for _, a := range args {
 		if a == "--json" {
 			asJSON = true
 		} else {
-			return fmt.Errorf("usage: on place [--repo <project>] [--json]")
+			shared = append(shared, a)
 		}
+	}
+	o, rest, err := parseFlags(shared)
+	if err != nil {
+		return err
+	}
+	if len(rest) > 0 {
+		return fmt.Errorf("usage: on place [--repo <project>] [--json]")
 	}
 	inv, err := load()
 	if err != nil {
