@@ -1,6 +1,7 @@
 package inventory
 
 import (
+	"github.com/bborn/on/internal/remote"
 	"os"
 	"path/filepath"
 	"strings"
@@ -389,5 +390,16 @@ func TestMacDefaultsToHighMemoryFloor(t *testing.T) {
 	h.MinFreeMB = &n
 	if h.MinFree("Darwin") != 12000 {
 		t.Fatal("min_free_mb should win on a Mac")
+	}
+}
+
+func TestLoadLocalHostNeedsNoSSHAlias(t *testing.T) {
+	inv, err := Load(write(t, "hosts:\n  me:\n    local: true\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := inv.Hosts["me"]
+	if !h.Local || h.SSH != remote.LocalTarget {
+		t.Fatalf("local host should use the local target, got %+v", h)
 	}
 }

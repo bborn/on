@@ -3,6 +3,7 @@ package mirror
 import (
 	"errors"
 	"fmt"
+	"github.com/bborn/on/internal/remote"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -697,5 +698,18 @@ func TestRunScriptReleasesTheReservationBeforeTheCommand(t *testing.T) {
 	script := RunScript(Run{Path: dir, Release: res, Cmd: []string{"sh", "-c", "test ! -e " + res}})
 	if out, err := exec.Command("sh", "-c", script).CombinedOutput(); err != nil {
 		t.Fatalf("reservation still there when the command started: %v %s", err, out)
+	}
+}
+
+func TestRsyncArgsLocalHasNoSSH(t *testing.T) {
+	args := strings.Join(RsyncArgs(remote.LocalTarget, "/src/tree", "~/w/.on-mirrors/x", Options{Delete: true}), " ")
+	for _, bad := range []string{"-e ", "--rsync-path", "<local>", " -z"} {
+		if strings.Contains(args, bad) {
+			t.Errorf("local rsync args contain %q: %s", bad, args)
+		}
+	}
+	home, _ := os.UserHomeDir()
+	if !strings.HasSuffix(args, "/src/tree/ "+home+"/w/.on-mirrors/x/") {
+		t.Errorf("unexpected paths: %s", args)
 	}
 }

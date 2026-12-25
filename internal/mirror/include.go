@@ -7,6 +7,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/bborn/on/internal/remote"
 )
 
 // ValidInclude reports why an include path is unusable, or "" when it is fine.
@@ -98,6 +100,9 @@ func copyFile(src, dst string) error {
 // they are usually secrets. (Not --chmod: macOS ships rsync 2.6.9, which
 // rejects the D/F form.)
 func IncludeRsyncArgs(target, stagedDir, remotePath string) []string {
+	if target == remote.LocalTarget {
+		return []string{"rsync", "-rtp", strings.TrimRight(stagedDir, "/") + "/", ExpandHome(remotePath) + "/"}
+	}
 	return []string{
 		"rsync", "-rtpz",
 		strings.TrimRight(stagedDir, "/") + "/",

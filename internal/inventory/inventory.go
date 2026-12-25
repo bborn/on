@@ -17,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/bborn/on/internal/mirror"
+	"github.com/bborn/on/internal/remote"
 	"gopkg.in/yaml.v3"
 )
 
@@ -25,8 +26,13 @@ type Host struct {
 	// Name is the inventory key, filled in during load.
 	Name string `yaml:"-"`
 
-	// SSH is an ssh_config alias. Required.
+	// SSH is an ssh_config alias. Required unless Local is set.
 	SSH string `yaml:"ssh"`
+
+	// Local marks this entry as the machine `on` runs on. Work placed here runs
+	// in a local shell and rsyncs to a local path: no ssh, no keys. Use it where
+	// the machine cannot ssh to itself.
+	Local bool `yaml:"local"`
 
 	// Workdir is where worktrees and sessions are rooted on the host.
 	// Defaults to DefaultWorkdir when empty.
@@ -504,8 +510,11 @@ func Load(path string) (*Inventory, error) {
 	}
 
 	for name, h := range inv.Hosts {
+		if h.Local {
+			h.SSH = remote.LocalTarget
+		}
 		if h.SSH == "" {
-			return nil, fmt.Errorf("host %q has no `ssh:` alias", name)
+			return nil, fmt.Errorf("host %q has no `ssh:` alias (or `local: true`)", name)
 		}
 		h.Name = name
 		if h.Workdir == "" {

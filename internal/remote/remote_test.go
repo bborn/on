@@ -173,3 +173,14 @@ func TestCommandExpandsTildeInWorkingDirectory(t *testing.T) {
 		t.Errorf("tilde should expand on the remote: %q", remoteCmd)
 	}
 }
+
+func TestCommandLocalRunsInShellWithoutSSH(t *testing.T) {
+	argv := Command(LocalTarget, Options{TTY: true, Dir: "/tmp"}, []string{"sh", "-c", "echo 'a b'"})
+	if argv[0] != "sh" || argv[1] != "-c" {
+		t.Fatalf("local command should use sh -c, got %v", argv)
+	}
+	out, err := exec.Command(argv[0], argv[1:]...).Output()
+	if err != nil || strings.TrimSpace(string(out)) != "a b" {
+		t.Fatalf("got %q, %v", out, err)
+	}
+}

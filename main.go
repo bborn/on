@@ -802,6 +802,11 @@ func cmdExec(args []string) error {
 
 	fmt.Fprintf(os.Stderr, "→ %s  syncing %s\n", host.Name, filepath.Base(local))
 
+	if host.Local {
+		if err := os.MkdirAll(mirror.ExpandHome(remotePath), 0o755); err != nil {
+			return err
+		}
+	}
 	sync := mirror.RsyncArgs(host.SSH, local, remotePath,
 		mirror.Options{Delete: true, Progress: true, Extra: cfg.Exclude})
 	rs := exec.Command(sync[0], sync[1:]...)

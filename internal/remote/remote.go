@@ -84,12 +84,26 @@ type Options struct {
 // DefaultConnectTimeout bounds how long a probe waits on an unreachable host.
 const DefaultConnectTimeout = 10
 
+// LocalTarget is the target name for the machine `on` is running on. Commands
+// for it run through a local shell, with no ssh, so a machine that cannot ssh
+// to itself can still be a host.
+const LocalTarget = "<local>"
+
 // Command builds the argv to run cmd on target.
 //
 // The remote command is passed as a single quoted string. When Dir is set the
 // command is prefixed with a cd, and `exec` replaces the wrapper shell so signals
 // and exit status belong to the real process rather than to an intermediary.
 func Command(target string, opts Options, cmd []string) []string {
+	if target == LocalTarget {
+		// Same string ssh would hand to the login shell, so quoting and cd/exec
+		// behave identically.
+		line := QuoteAll(cmd)
+		if opts.Dir != "" {
+			line = fmt.Sprintf("cd %s && exec %s", QuotePath(opts.Dir), line)
+		}
+		return []string{"sh", "-c", line}
+	}
 	argv := []string{"ssh"}
 
 	timeout := opts.ConnectTimeout

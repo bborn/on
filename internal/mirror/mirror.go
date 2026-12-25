@@ -14,6 +14,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
@@ -138,11 +139,14 @@ func (o Options) excludes() []string {
 
 // RsyncArgs builds the rsync invocation that pushes localPath to the host.
 func RsyncArgs(target, localPath, remotePath string, o Options) []string {
+	local := target == remote.LocalTarget
 	args := []string{
 		"rsync",
 		"-a", // preserve modes and times, so rebuilds are not triggered spuriously
-		"-z", // compress: source is text, and the link may be slow
 		"--partial",
+	}
+	if !local {
+		args = append(args, "-z") // compress: source is text, and the link may be slow
 	}
 	if o.Delete {
 		args = append(args, "--delete")
@@ -158,6 +162,13 @@ func RsyncArgs(target, localPath, remotePath string, o Options) []string {
 	}
 	for _, e := range o.excludes() {
 		args = append(args, "--exclude", e)
+	}
+
+	if local {
+		// The destination is a path on this machine, which the caller creates
+		// (see LocalDir): rsync does not make parents, and there is no far side.
+		args = append(args, strings.TrimRight(localPath, "/")+"/", ExpandHome(remotePath)+"/")
+		return args
 	}
 
 	// The mirror directory may not exist yet. --rsync-path runs on the far side,
@@ -177,6 +188,17 @@ func RsyncArgs(target, localPath, remotePath string, o Options) []string {
 		strings.TrimRight(localPath, "/")+"/",
 		target+":"+remotePath+"/")
 	return args
+}
+
+// ExpandHome replaces a leading ~ with this user's home, for paths that rsync
+// or Go must resolve themselves because no remote shell will.
+func ExpandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if h, err := os.UserHomeDir(); err == nil {
+			return h + p[1:]
+		}
+	}
+	return p
 }
 
 // StampRoot and LockRoot sit beside the mirrors rather than inside them.
