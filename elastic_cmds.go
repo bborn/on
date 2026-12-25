@@ -549,6 +549,10 @@ func cmdForward(args []string) error {
 		}
 	}
 
+	if host.Local {
+		return fmt.Errorf("%s is this machine: port %d is already reachable at localhost:%d, nothing to forward", host.Name, remotePort, remotePort)
+	}
+
 	// Without a tty, sshd does not signal the remote command when the tunnel
 	// drops, so a plain sleep would outlive it and keep the server "busy" until
 	// max_hours. Watching the sshd session process ends it with the tunnel.

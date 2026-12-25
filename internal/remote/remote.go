@@ -7,6 +7,7 @@ package remote
 
 import (
 	"fmt"
+	"os"
 	"strings"
 )
 
@@ -89,6 +90,34 @@ const DefaultConnectTimeout = 10
 // to itself can still be a host.
 const LocalTarget = "<local>"
 
+// localEnv are the variables a local run keeps from the caller; ssh would
+// likewise start the command from a clean login environment, so the caller's
+// DATABASE_URL, RAILS_ENV, BUNDLE_GEMFILE, TMUX, API keys and the like must not
+// leak into a run. The user's shell startup files set the rest.
+var localEnv = []string{"HOME", "USER", "LOGNAME", "SHELL", "PATH", "TERM", "LANG"}
+
+// localCommand runs cmd through the user's shell, as sshd would, in a minimal
+// environment. Every layer ends in `exec`, so the real command replaces the
+// wrappers and a signal to the returned process reaches it (dash does not exec
+// the last command of `sh -c` on its own).
+func localCommand(opts Options, cmd []string) []string {
+	line := "exec " + QuoteAll(cmd)
+	if opts.Dir != "" {
+		line = fmt.Sprintf("cd %s && %s", QuotePath(opts.Dir), line)
+	}
+	shell := os.Getenv("SHELL")
+	if shell == "" {
+		shell = "sh"
+	}
+	argv := []string{"env", "-i"}
+	for _, k := range localEnv {
+		if v, ok := os.LookupEnv(k); ok {
+			argv = append(argv, k+"="+v)
+		}
+	}
+	return append(argv, shell, "-c", line)
+}
+
 // Command builds the argv to run cmd on target.
 //
 // The remote command is passed as a single quoted string. When Dir is set the
@@ -96,13 +125,7 @@ const LocalTarget = "<local>"
 // and exit status belong to the real process rather than to an intermediary.
 func Command(target string, opts Options, cmd []string) []string {
 	if target == LocalTarget {
-		// Same string ssh would hand to the login shell, so quoting and cd/exec
-		// behave identically.
-		line := QuoteAll(cmd)
-		if opts.Dir != "" {
-			line = fmt.Sprintf("cd %s && exec %s", QuotePath(opts.Dir), line)
-		}
-		return []string{"sh", "-c", line}
+		return localCommand(opts, cmd)
 	}
 	argv := []string{"ssh"}
 

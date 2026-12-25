@@ -403,3 +403,14 @@ func TestLoadLocalHostNeedsNoSSHAlias(t *testing.T) {
 		t.Fatalf("local host should use the local target, got %+v", h)
 	}
 }
+
+func TestLoadLocalRelativeWorkdirIsUnderHome(t *testing.T) {
+	inv, err := Load(write(t, "hosts:\n  me:\n    local: true\n    workdir: work\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, _ := os.UserHomeDir()
+	if got := inv.Hosts["me"].Workdir; got != home+"/work" {
+		t.Fatalf("workdir = %q", got)
+	}
+}

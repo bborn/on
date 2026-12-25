@@ -520,6 +520,14 @@ func Load(path string) (*Inventory, error) {
 		if h.Workdir == "" {
 			h.Workdir = DefaultWorkdir
 		}
+		if h.Local && !filepath.IsAbs(h.Workdir) && h.Workdir != "~" && !strings.HasPrefix(h.Workdir, "~/") {
+			// A remote shell starts in $HOME, so a relative workdir means
+			// "under home" there; here it would resolve against the caller's
+			// cwd and put the mirror inside the source tree.
+			if home, err := os.UserHomeDir(); err == nil {
+				h.Workdir = filepath.Join(home, h.Workdir)
+			}
+		}
 		inv.Hosts[name] = h
 	}
 

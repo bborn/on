@@ -2,8 +2,10 @@ package remote
 
 import (
 	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestQuote(t *testing.T) {
@@ -176,11 +178,40 @@ func TestCommandExpandsTildeInWorkingDirectory(t *testing.T) {
 
 func TestCommandLocalRunsInShellWithoutSSH(t *testing.T) {
 	argv := Command(LocalTarget, Options{TTY: true, Dir: "/tmp"}, []string{"sh", "-c", "echo 'a b'"})
-	if argv[0] != "sh" || argv[1] != "-c" {
-		t.Fatalf("local command should use sh -c, got %v", argv)
+	if argv[0] == "ssh" || argv[len(argv)-2] != "-c" {
+		t.Fatalf("local command should be a shell -c, got %v", argv)
 	}
 	out, err := exec.Command(argv[0], argv[1:]...).Output()
 	if err != nil || strings.TrimSpace(string(out)) != "a b" {
 		t.Fatalf("got %q, %v", out, err)
+	}
+}
+
+func TestLocalCommandIsExecChainAndMinimalEnv(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://leak")
+	t.Setenv("RAILS_ENV", "production")
+	argv := Command(LocalTarget, Options{}, []string{"sh", "-c", "echo [$DATABASE_URL$RAILS_ENV]; echo $HOME"})
+	line := argv[len(argv)-1]
+	if !strings.HasPrefix(line, "exec ") {
+		t.Fatalf("wrapper must exec, got %q", line)
+	}
+	out, err := exec.Command(argv[0], argv[1:]...).Output()
+	if err != nil || !strings.HasPrefix(string(out), "[]\n") {
+		t.Fatalf("caller env leaked or failed: %q %v", out, err)
+	}
+}
+
+func TestLocalCommandSignalReachesCommand(t *testing.T) {
+	argv := Command(LocalTarget, Options{}, []string{"sleep", "30"})
+	c := exec.Command(argv[0], argv[1:]...)
+	if err := c.Start(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(300 * time.Millisecond)
+	out, _ := exec.Command("ps", "-o", "comm=", "-p", strconv.Itoa(c.Process.Pid)).Output()
+	c.Process.Kill()
+	c.Wait()
+	if got := strings.TrimSpace(string(out)); got != "sleep" {
+		t.Fatalf("pid we started should be the command itself, is %q", got)
 	}
 }
