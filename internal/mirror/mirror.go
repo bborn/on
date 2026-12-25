@@ -219,6 +219,12 @@ func StampPath(workdir, localPath string) string {
 		filepath.Base(Path(workdir, localPath))
 }
 
+// UsedPath is touched at the start of every run; `on cleanup` reads it to tell
+// how long a mirror has been idle. SrcPath holds the local tree the mirror was
+// synced from, so cleanup can tell when that worktree is gone.
+func UsedPath(workdir, localPath string) string { return StampPath(workdir, localPath) + ".used" }
+func SrcPath(workdir, localPath string) string  { return StampPath(workdir, localPath) + ".src" }
+
 // LockPath returns the lock file for a named lock on a host.
 //
 // The name is a config value, so it is reduced to one safe path segment: a lock
@@ -239,6 +245,10 @@ func LockPath(workdir, name string) string {
 type Run struct {
 	// Path is the mirror directory on the remote host.
 	Path string
+
+	// Used and Src are the stamp files described at UsedPath; Source is what
+	// goes into Src. All three empty means no bookkeeping.
+	Used, Src, Source string
 
 	// Release is a placement reservation file removed just before the command
 	// starts (the command's own load takes over from it). Empty means none.
@@ -310,6 +320,11 @@ func RunScript(r Run) string {
 	// QuotePath, not Quote: the mirror path carries the host's ~.
 	cd := fmt.Sprintf("cd %s || exit 1\n", remote.QuotePath(r.Path))
 	outer.WriteString(cd)
+	if r.Used != "" {
+		// Best effort: bookkeeping must never fail a run.
+		fmt.Fprintf(&outer, "{ mkdir -p %s && touch %s && printf '%%s\\n' %s > %s; } 2>/dev/null || true\n",
+			remote.QuotePath(path.Dir(r.Used)), remote.QuotePath(r.Used), remote.Quote(r.Source), remote.QuotePath(r.Src))
+	}
 	if len(r.Remove) > 0 {
 		fmt.Fprintf(&outer, "rm -f -- %s\n", remote.QuoteAll(r.Remove))
 	}

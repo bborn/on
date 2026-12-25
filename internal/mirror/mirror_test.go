@@ -713,3 +713,12 @@ func TestRsyncArgsLocalHasNoSSH(t *testing.T) {
 		t.Errorf("unexpected paths: %s", args)
 	}
 }
+
+func TestRunScriptRecordsUseAndSource(t *testing.T) {
+	s := RunScript(Run{Path: "~/m/x", Used: "~/m/.stamps/x.used", Src: "~/m/.stamps/x.src", Source: "/src/it's", Cmd: []string{"true"}})
+	for _, w := range []string{`touch "$HOME"/m/.stamps/x.used`, "'/src/it'\\''s'", "|| true"} {
+		if !strings.Contains(s, w) {
+			t.Errorf("script lacks %q:\n%s", w, s)
+		}
+	}
+}

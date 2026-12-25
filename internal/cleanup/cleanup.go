@@ -36,7 +36,7 @@ func ExecRunner(dir, name string, args ...string) (string, error) {
 // Options configures a run. Zero values are filled by Defaults.
 type Options struct {
 	DryRun bool
-	// Only limits the run to some steps: "db", "worktrees", "log". Empty is all.
+	// Only limits the run to some steps: "db", "worktrees", "log", "mirrors". Empty is all.
 	Only map[string]bool
 
 	PGHost string // socket directory
@@ -51,6 +51,11 @@ type Options struct {
 	BB            string // the bb binary
 
 	LogMaxBytes int64
+
+	// MirrorRoots are the .on-mirrors directories to expire (see mirrors.go).
+	MirrorRoots []string
+	MirrorIdle  time.Duration
+	MirrorGone  time.Duration
 
 	Now func() time.Time
 	Out io.Writer
@@ -98,6 +103,12 @@ func (o *Options) Defaults() {
 	if o.LogMaxBytes == 0 {
 		o.LogMaxBytes = 100 << 20
 	}
+	if o.MirrorIdle == 0 {
+		o.MirrorIdle = DefaultIdle
+	}
+	if o.MirrorGone == 0 {
+		o.MirrorGone = DefaultGone
+	}
 	if o.Now == nil {
 		o.Now = time.Now
 	}
@@ -132,6 +143,7 @@ func All(o Options) error {
 	step("db", o.dropTestDatabases)
 	step("worktrees", o.removeWorktrees)
 	step("log", o.truncateLog)
+	step("mirrors", o.expireMirrors)
 	o.logf("free space on %s: %s", o.PGData, freeSpace(o.PGData))
 	return first
 }

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -31,6 +32,8 @@ usage:
   on exec [--repo <p>] <command>   sync this directory to a host and run there
   on exec <pool> <command>         the same, on a server from an elastic pool
   on exec --include <command>      also sync the project's include files (e.g. for a dev server)
+  on budget run [-w N] -- <cmd>    take test-worker tokens from the machine-wide pool, then run
+  on budget status                 free tokens, mode (log|enforce), recent runs
   on forward <host|pool> <port>    reach a remote port (e.g. a dev server) on localhost
   on ls                            list hosts with load and free memory
   on ps                            list live sessions across the fleet
@@ -107,6 +110,8 @@ func run(args []string) error {
 		return cmdCleanup(args[1:])
 	case "place":
 		return cmdPlace(args[1:])
+	case "budget":
+		return cmdBudget(args[1:])
 	case "forward":
 		return cmdForward(args[1:])
 	case "completion":
@@ -826,9 +831,20 @@ func cmdExec(args []string) error {
 		remove = cfg.Include
 	}
 
+	if host.Local {
+		// One machine-wide pool of test workers (see `on budget`). Inside the
+		// lock, so a run queued on its project's lock holds no tokens.
+		if exe, err := os.Executable(); err == nil {
+			cmd = append([]string{exe, "budget", "run", "-w", strconv.Itoa(execWorkers(inv, repo)(host)), "--"}, cmd...)
+		}
+	}
+
 	run := mirror.Run{
 		Release:       reservation,
 		Path:          remotePath,
+		Used:          mirror.UsedPath(host.Workdir, local),
+		Src:           mirror.SrcPath(host.Workdir, local),
+		Source:        local,
 		Env:           host.ExecEnv(repo, cfg.Env),
 		Setup:         cfg.Setup,
 		Prepare:       cfg.Prepare,
