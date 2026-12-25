@@ -194,6 +194,9 @@ func (p *Pool) Acquire(r Request) (*Grant, error) {
 	if want > p.Cfg.MaxPerRun {
 		want = p.Cfg.MaxPerRun
 	}
+	if want > p.Cfg.Tokens {
+		want = p.Cfg.Tokens // more than the pool holds could never be granted
+	}
 	min := r.Min
 	if min < 1 {
 		min = (want + 1) / 2

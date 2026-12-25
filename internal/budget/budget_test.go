@@ -110,3 +110,18 @@ func writeCfg(t *testing.T, s string) string {
 	}
 	return p
 }
+
+func TestMinAboveThePoolDoesNotWaitForever(t *testing.T) {
+	p := pool(t, "enforce", 3)
+	p.Cfg.MaxPerRun = 12
+	done := make(chan *Grant, 1)
+	go func() { g, _ := p.Acquire(Request{Want: 10, Min: 10}); done <- g }()
+	select {
+	case g := <-done:
+		if g.Workers != 3 {
+			t.Fatalf("workers = %d", g.Workers)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waited for tokens that do not exist")
+	}
+}

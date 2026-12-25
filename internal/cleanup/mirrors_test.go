@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -14,11 +15,16 @@ func mkmirror(t *testing.T, root, name string, idle time.Duration, src string) s
 	os.MkdirAll(d, 0o755)
 	os.WriteFile(filepath.Join(d, "f"), []byte("data"), 0o644)
 	old := now.Add(-idle)
+	os.Chtimes(filepath.Join(d, "f"), old, old)
 	os.Chtimes(d, old, old)
+	os.MkdirAll(filepath.Join(root, stampDir), 0o755)
 	if src != "" {
-		os.MkdirAll(filepath.Join(root, stampDir), 0o755)
 		os.WriteFile(filepath.Join(root, stampDir, name+".src"), []byte(src+"\n"), 0o644)
 	}
+	// A client that stamps its runs: .used is as old as the last use.
+	u := filepath.Join(root, stampDir, name+".used")
+	os.WriteFile(u, nil, 0o644)
+	os.Chtimes(u, old, old)
 	return d
 }
 
@@ -56,9 +62,7 @@ func TestMirrorsExpireByIdleAndGoneSource(t *testing.T) {
 func TestMirrorUsedStampKeepsOldDirectory(t *testing.T) {
 	o, root := mirrorOpts(t, false)
 	d := mkmirror(t, root, "used-1", 30*24*time.Hour, "")
-	os.MkdirAll(filepath.Join(root, stampDir), 0o755)
 	u := filepath.Join(root, stampDir, "used-1.used")
-	os.WriteFile(u, nil, 0o644)
 	os.Chtimes(u, now.Add(-time.Hour), now.Add(-time.Hour))
 	o.expireMirrors()
 	if !exists(d) {
@@ -97,8 +101,78 @@ func TestMirrorKeepsDotDirsSymlinksAndForeignRoots(t *testing.T) {
 func TestMirrorInUseIsKept(t *testing.T) {
 	o, root := mirrorOpts(t, false)
 	d := mkmirror(t, root, "busy-1", 30*24*time.Hour, "")
-	why, remove := o.mirrorVerdict(root, "busy-1", d, []string{d + "/app"})
+	why, remove := o.mirrorVerdict(root, "busy-1", d, []string{d + "/app"}, false)
 	if remove || !strings.Contains(why, "in use") {
 		t.Errorf("verdict %q %v", why, remove)
+	}
+}
+
+func unstamp(root, name string) {
+	os.Remove(filepath.Join(root, stampDir, name+".used"))
+}
+
+func TestMirrorNobodyStampedGetsGraceFromFirstSight(t *testing.T) {
+	o, root := mirrorOpts(t, false)
+	d := mkmirror(t, root, "laptop-1", 30*24*time.Hour, "")
+	unstamp(root, "laptop-1")
+	o.expireMirrors()
+	if !exists(d) {
+		t.Fatal("removed on first sight, though no stamp says it is idle")
+	}
+	if !exists(filepath.Join(root, stampDir, "laptop-1.seen")) {
+		t.Fatal("first sight not recorded")
+	}
+	o.Now = func() time.Time { return now.Add(8 * 24 * time.Hour) }
+	o.expireMirrors()
+	if exists(d) {
+		t.Fatal("still there 8 days after first sight")
+	}
+}
+
+func TestMirrorRecentFilesInsideCountAsUse(t *testing.T) {
+	o, root := mirrorOpts(t, false)
+	d := mkmirror(t, root, "laptop-2", 30*24*time.Hour, "")
+	unstamp(root, "laptop-2")
+	os.MkdirAll(filepath.Join(d, "log"), 0o755)
+	os.WriteFile(filepath.Join(d, "log", "test.log"), nil, 0o644)
+	o.expireMirrors()
+	os.Chtimes(filepath.Join(root, stampDir, "laptop-2.seen"), now.Add(-30*24*time.Hour), now.Add(-30*24*time.Hour))
+	os.Chtimes(filepath.Join(d, "log", "test.log"), now.Add(-time.Hour), now.Add(-time.Hour))
+	os.Chtimes(filepath.Join(d, "log"), now.Add(-time.Hour), now.Add(-time.Hour))
+	os.Chtimes(d, now.Add(-30*24*time.Hour), now.Add(-30*24*time.Hour))
+	o.expireMirrors()
+	if !exists(d) {
+		t.Fatal("a mirror written to an hour ago was removed")
+	}
+}
+
+func TestMirrorDryRunWritesNoSeenStamp(t *testing.T) {
+	o, root := mirrorOpts(t, true)
+	mkmirror(t, root, "x-1", 30*24*time.Hour, "")
+	unstamp(root, "x-1")
+	o.expireMirrors()
+	if exists(filepath.Join(root, stampDir, "x-1.seen")) {
+		t.Fatal("dry run wrote a stamp")
+	}
+}
+
+func TestMirrorHeldByARunIsKept(t *testing.T) {
+	o, root := mirrorOpts(t, false)
+	d := mkmirror(t, root, "held-1", 30*24*time.Hour, "")
+	f, _ := os.OpenFile(filepath.Join(root, stampDir, "held-1.lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	defer f.Close()
+	syscall.Flock(int(f.Fd()), syscall.LOCK_SH)
+	o.expireMirrors()
+	if !exists(d) {
+		t.Fatal("removed a mirror a run holds")
+	}
+}
+
+func TestMirrorRecordedFromAnotherMachineIsNotJudgedGone(t *testing.T) {
+	o, root := mirrorOpts(t, false)
+	d := mkmirror(t, root, "rel-1", 2*24*time.Hour, "not-an-absolute-path")
+	o.expireMirrors()
+	if !exists(d) {
+		t.Fatal("removed on a source path that cannot be checked here")
 	}
 }

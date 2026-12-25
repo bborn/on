@@ -722,3 +722,10 @@ func TestRunScriptRecordsUseAndSource(t *testing.T) {
 		}
 	}
 }
+
+func TestRunScriptWithoutSourceWritesNoSrcFile(t *testing.T) {
+	s := RunScript(Run{Path: "~/m/x", Used: "~/m/.stamps/x.used", Src: "~/m/.stamps/x.src", Cmd: []string{"true"}})
+	if strings.Contains(s, "x.src") || !strings.Contains(s, "x.used") {
+		t.Errorf("script:\n%s", s)
+	}
+}

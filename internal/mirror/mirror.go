@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/bborn/on/internal/remote"
 )
@@ -225,6 +226,29 @@ func StampPath(workdir, localPath string) string {
 func UsedPath(workdir, localPath string) string { return StampPath(workdir, localPath) + ".used" }
 func SrcPath(workdir, localPath string) string  { return StampPath(workdir, localPath) + ".src" }
 
+// HoldPath is the per-mirror lock `on exec` holds (shared) for the whole run on
+// the machine it runs on; `on cleanup` takes it exclusively before removing the
+// mirror, and skips the mirror when it cannot.
+func HoldPath(workdir, localPath string) string { return StampPath(workdir, localPath) + ".lock" }
+
+// Hold takes the shared per-mirror lock for this process's lifetime. It is only
+// meaningful where the mirror is on this machine.
+func Hold(workdir, localPath string) (*os.File, error) {
+	p := ExpandHome(HoldPath(workdir, localPath))
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 // LockPath returns the lock file for a named lock on a host.
 //
 // The name is a config value, so it is reduced to one safe path segment: a lock
@@ -322,8 +346,12 @@ func RunScript(r Run) string {
 	outer.WriteString(cd)
 	if r.Used != "" {
 		// Best effort: bookkeeping must never fail a run.
-		fmt.Fprintf(&outer, "{ mkdir -p %s && touch %s && printf '%%s\\n' %s > %s; } 2>/dev/null || true\n",
-			remote.QuotePath(path.Dir(r.Used)), remote.QuotePath(r.Used), remote.Quote(r.Source), remote.QuotePath(r.Src))
+		src := ""
+		if r.Src != "" && r.Source != "" {
+			src = fmt.Sprintf(" && printf '%%s\\n' %s > %s", remote.Quote(r.Source), remote.QuotePath(r.Src))
+		}
+		fmt.Fprintf(&outer, "{ mkdir -p %s && touch %s%s; } 2>/dev/null || true\n",
+			remote.QuotePath(path.Dir(r.Used)), remote.QuotePath(r.Used), src)
 	}
 	if len(r.Remove) > 0 {
 		fmt.Fprintf(&outer, "rm -f -- %s\n", remote.QuoteAll(r.Remove))

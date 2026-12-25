@@ -808,6 +808,11 @@ func cmdExec(args []string) error {
 	fmt.Fprintf(os.Stderr, "→ %s  syncing %s\n", host.Name, filepath.Base(local))
 
 	if host.Local {
+		// Held until this process exits: `on cleanup` will not remove the
+		// mirror while it is.
+		if _, err := mirror.Hold(host.Workdir, local); err != nil {
+			fmt.Fprintf(os.Stderr, "on: cannot lock the mirror (%v); continuing\n", err)
+		}
 		if err := os.MkdirAll(mirror.ExpandHome(remotePath), 0o755); err != nil {
 			return err
 		}
@@ -844,7 +849,7 @@ func cmdExec(args []string) error {
 		Path:          remotePath,
 		Used:          mirror.UsedPath(host.Workdir, local),
 		Src:           mirror.SrcPath(host.Workdir, local),
-		Source:        local,
+		Source:        sourceFor(host, local),
 		Env:           host.ExecEnv(repo, cfg.Env),
 		Setup:         cfg.Setup,
 		Prepare:       cfg.Prepare,
@@ -940,4 +945,14 @@ func syncIncludes(host inventory.Host, local, remotePath string, includes []stri
 		return fmt.Errorf("syncing include files to %s failed: %w", host.Name, err)
 	}
 	return nil
+}
+
+// sourceFor is the source path to record beside a mirror, only when this
+// machine is where the source lives: `on cleanup` stats it, and a laptop path
+// recorded on a server would always look gone.
+func sourceFor(host inventory.Host, local string) string {
+	if host.Local {
+		return local
+	}
+	return ""
 }
